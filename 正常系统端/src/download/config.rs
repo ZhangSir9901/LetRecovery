@@ -1,3 +1,4 @@
+//! 本文件核心作用：在线与本地软件、系统镜像及PE目录数据契约与解析模型。
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -168,6 +169,8 @@ pub struct OnlineSoftware {
     pub md5_nt5: Option<String>,
     #[serde(default)]
     pub sha256_nt5: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_spec: Option<lr_core::custom_software_deploy::CustomPackageSpec>,
 }
 
 /// v4 软件分类。在线下载页和预装应用选择器共用这一结构。

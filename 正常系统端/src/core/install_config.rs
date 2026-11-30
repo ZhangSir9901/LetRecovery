@@ -1,3 +1,4 @@
+//! 本文件核心作用：正常系统端向PE端传递的受认证安装配置序列化与反序列化边界。
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -2226,6 +2227,7 @@ mod tests {
             filename: "VMware-tools.exe".to_owned(),
             silent_command: r#""{installer}" /S /v"/qn REBOOT=R""#.to_owned(),
             requires_admin: true,
+            custom_spec: None,
         }];
         let encoded = lr_core::software_install::encode_selected_packages(&packages).unwrap();
         let source = InstallConfig {

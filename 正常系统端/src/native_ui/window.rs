@@ -1,3 +1,4 @@
+//! 本文件核心作用：正常系统端原生Win32主窗口事件循环、页面调度及本地/在线预装应用弹窗集成。
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6756,11 +6757,8 @@ impl NativeWindow {
             .advanced_options
             .wifi_detected
             .unwrap_or(false);
+        let preinstall_catalogue_available = !self.merged_preinstall_categories().is_empty();
         if let Some(page) = &mut self.advanced_page {
-            let preinstall_catalogue_available = !self
-                .download_controller
-                .preinstall_software_categories()
-                .is_empty();
             let vmware_tools_available = self.machine_environment == MachineEnvironment::Vmware
                 && self.download_controller.vmware_tools_entry().is_some();
             page.set_context(AdvancedPageContext {
@@ -6778,6 +6776,12 @@ impl NativeWindow {
                     == crate::core::app_config::UiMode::Advanced,
             });
         }
+    }
+
+    fn merged_preinstall_categories(&self) -> Vec<crate::download::config::SoftwareCategory> {
+        let mut merged = crate::core::local_software_catalog::scan_executable_custom_apps();
+        merged.extend(self.download_controller.preinstall_software_categories());
+        merged
     }
 
     unsafe fn handle_wifi_migration_toggle(&mut self, hwnd: HWND) {
@@ -10324,13 +10328,20 @@ impl NativeWindow {
             .as_mut()
             .and_then(|dialog| dialog.take_intent())
         {
-            Some(PreinstallDialogIntent::Apply(packages)) => {
+            Some(PreinstallDialogIntent::Apply { packages, location }) => {
                 let selected = packages.len();
                 self.preinstall_selection_user_set = true;
                 self.app_config
                     .install_prefs
                     .advanced_options
                     .preinstalled_software = packages;
+                self.app_config
+                    .install_prefs
+                    .advanced_options
+                    .software_install_location = location;
+                if let Err(error) = self.app_config.save() {
+                    log::warn!("保存预装软件安装路径配置失败: {error}");
+                }
                 if let Some(page) = &self.advanced_page {
                     page.set_preinstalled_software_count(selected);
                 }
@@ -11815,6 +11826,13 @@ impl NativeWindow {
                     }
                 }
             }
+        }
+        if prefs.unattended_install && !prefs.advanced_options.preinstalled_software.is_empty() {
+            let location = prefs.advanced_options.software_install_location.clone();
+            crate::core::local_software_catalog::apply_location_policy(
+                &mut prefs.advanced_options.preinstalled_software,
+                &location,
+            );
         }
         let image_path = self.effective_image_path.clone().unwrap_or_default();
         let is_gho = std::path::Path::new(&image_path)
@@ -15418,6 +15436,14 @@ unsafe extern "system" fn window_proc(
                     }
                     return LRESULT(0);
                 }
+                if NativePreinstallDialog::owns_command(command_id) {
+                    if notification == BN_CLICKED as u16 {
+                        if let Some(dialog) = &mut state.preinstall_dialog {
+                            dialog.handle_command(command_id);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if NativeHardwareInspectorDialog::owns_command(command_id) {
                     if notification == BN_CLICKED as u16 {
                         if let Some(dialog) = &mut state.hardware_inspector_dialog {
@@ -15508,7 +15534,7 @@ unsafe extern "system" fn window_proc(
                         {
                             return LRESULT(0);
                         }
-                        let categories = state.download_controller.preinstall_software_categories();
+                        let categories = state.merged_preinstall_categories();
                         if categories.is_empty() {
                             log::warn!("预装应用目录当前不可用，不显示选择窗口");
                             return LRESULT(0);
@@ -15518,6 +15544,12 @@ unsafe extern "system" fn window_proc(
                             .install_prefs
                             .advanced_options
                             .preinstalled_software
+                            .clone();
+                        let initial_location = state
+                            .app_config
+                            .install_prefs
+                            .advanced_options
+                            .software_install_location
                             .clone();
                         // 打开时不再自动勾选。检测到的“目标系统已安装且在目录里”的软件只作为对话框
                         // 顶部“自动勾选”按钮的建议，按一次勾上，再按一次取消。
@@ -15552,7 +15584,11 @@ unsafe extern "system" fn window_proc(
                         };
                         let _ = state.preinstall_selection_user_set;
                         match NativePreinstallDialog::create(
-                            hwnd, categories, &selected, &suggested,
+                            hwnd,
+                            categories,
+                            &selected,
+                            &suggested,
+                            &initial_location,
                         ) {
                             Ok(mut dialog) => {
                                 dialog.show_modeless();

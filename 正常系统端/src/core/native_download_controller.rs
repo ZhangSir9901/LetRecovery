@@ -1,4 +1,4 @@
-//! Side-effect-free controller for the native online-download page.
+//! 本文件核心作用：原生在线下载页面无副作用控制器，负责目录选择与安装包计划生成。
 //!
 //! The Win32 page owns controls and notifications. This module owns catalogue
 //! selection and turns an explicit user action into a validated task plan. It
@@ -254,6 +254,7 @@ impl NativeDownloadController {
             filename: software.filename.clone(),
             silent_command,
             requires_admin: software.requires_admin,
+            custom_spec: software.custom_spec.clone(),
         })
     }
 
@@ -566,6 +567,7 @@ mod tests {
                 silent_command: Some("{installer} /S".into()),
                 requires_admin: true,
                 vm_tools: false,
+                custom_spec: None,
             }],
             ..Default::default()
         }

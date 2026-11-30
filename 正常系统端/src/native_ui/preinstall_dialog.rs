@@ -1,3 +1,4 @@
+//! 本文件核心作用：预装应用分类多选及C盘/D盘/自定义安装路径选择原生Win32弹窗。
 //! Native category/checklist dialog for selecting applications installed after Windows setup.
 //!
 //! The dialog is presentation-only. It stores selections by the v4 catalogue's stable software
@@ -7,9 +8,11 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use lr_core::custom_software_deploy::{InstallDrivePreference, SoftwareInstallLocationConfig};
 use lr_core::software_install::{validate_selected_packages, SelectedSoftwarePackage};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     LIST_VIEW_ITEM_STATE_FLAGS, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW,
     LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
@@ -18,13 +21,15 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, MoveWindow, SendMessageW, SetWindowTextW, WS_BORDER, WS_TABSTOP, WS_VSCROLL,
+    GetClientRect, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetWindowTextW,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_OWNERDRAW, ES_AUTOHSCROLL, WM_GETFONT,
+    WS_BORDER, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
 };
 
 use super::controls::{child, wide};
 use super::dialog::{DialogButtons, DialogResult, DialogShell, DialogSpec};
-use super::layout::LayoutMetrics;
-use super::theme::{apply_list_view_theme, Palette};
+use super::layout::{measure_text, LayoutMetrics};
+use super::theme::{apply_control_theme, apply_list_view_theme, NativeControlKind, Palette};
 use super::GetDpiForWindow;
 use crate::core::native_download_controller::NativeDownloadController;
 use crate::download::config::SoftwareCategory;
@@ -32,6 +37,11 @@ use crate::download::config::SoftwareCategory;
 pub const ID_PREINSTALL_CATEGORY: u16 = 65_000;
 const ID_PREINSTALL_LIST: u16 = 65_001;
 pub const ID_PREINSTALL_AUTO_SELECT: u16 = 65_002;
+pub const ID_PREINSTALL_LOC_D: u16 = 65_003;
+pub const ID_PREINSTALL_LOC_C: u16 = 65_004;
+pub const ID_PREINSTALL_LOC_CUSTOM: u16 = 65_005;
+const ID_PREINSTALL_LOC_EDIT: u16 = 65_006;
+pub const ID_PREINSTALL_LOC_BROWSE: u16 = 65_007;
 
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVIS_STATEIMAGEMASK: u32 = 0xF000;
@@ -40,7 +50,10 @@ const UNCHECKED_STATE_IMAGE: u32 = 1 << 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreinstallDialogIntent {
-    Apply(Vec<SelectedSoftwarePackage>),
+    Apply {
+        packages: Vec<SelectedSoftwarePackage>,
+        location: SoftwareInstallLocationConfig,
+    },
     Close,
 }
 
@@ -51,6 +64,11 @@ pub struct NativePreinstallDialog {
     active_category: usize,
     category_list: HWND,
     package_list: HWND,
+    location_d: HWND,
+    location_c: HWND,
+    location_custom: HWND,
+    location_edit: HWND,
+    location_browse: HWND,
     auto_select: HWND,
     /// 目标系统已安装、且在本次目录中的软件。只作为“自动勾选”按钮的建议，打开时不自动勾选。
     suggested_ids: BTreeSet<String>,
@@ -59,11 +77,22 @@ pub struct NativePreinstallDialog {
 }
 
 impl NativePreinstallDialog {
+    pub fn owns_command(command_id: u16) -> bool {
+        matches!(
+            command_id,
+            ID_PREINSTALL_LOC_D
+                | ID_PREINSTALL_LOC_C
+                | ID_PREINSTALL_LOC_CUSTOM
+                | ID_PREINSTALL_LOC_BROWSE
+        )
+    }
+
     pub unsafe fn create(
         owner: HWND,
         categories: Vec<SoftwareCategory>,
         selected: &[SelectedSoftwarePackage],
         suggested: &[SelectedSoftwarePackage],
+        initial_location: &SoftwareInstallLocationConfig,
     ) -> windows::core::Result<Self> {
         let shell = DialogShell::create(
             owner,
@@ -71,10 +100,10 @@ impl NativePreinstallDialog {
                 window_title: crate::tr!("选择预装应用"),
                 title: crate::tr!("选择预装应用"),
                 description: crate::tr!(
-                    "选中的应用将在 Windows 安装完成后按服务器提供的静默参数安装。"
+                    "选中的应用将在 Windows 安装完成后自动部署并按所选位置安装。"
                 ),
-                width: 780,
-                height: 570,
+                width: 820,
+                height: 650,
                 buttons: DialogButtons {
                     primary: crate::tr!("确定"),
                     secondary: None,
@@ -82,15 +111,51 @@ impl NativePreinstallDialog {
                 },
             },
         )?;
+        let parent = shell.content();
         let auto_select = child(
-            shell.content(),
+            parent,
             w!("BUTTON"),
             &crate::tr!("自动勾选"),
             super::tool_dialogs::content_command_button_style(),
             ID_PREINSTALL_AUTO_SELECT,
         )?;
+        let location_d = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("默认装到 D 盘 (D:\\Program Files，无D盘自动转C盘)"),
+            BS_AUTORADIOBUTTON | WS_GROUP.0 as i32 | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_LOC_D,
+        )?;
+        let location_c = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("装到 C 盘 (C:\\Program Files)"),
+            BS_AUTORADIOBUTTON | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_LOC_C,
+        )?;
+        let location_custom = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("自定义目录："),
+            BS_AUTORADIOBUTTON | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_LOC_CUSTOM,
+        )?;
+        let location_edit = child(
+            parent,
+            w!("EDIT"),
+            initial_location.custom_directory.trim(),
+            ES_AUTOHSCROLL | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_LOC_EDIT,
+        )?;
+        let location_browse = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("浏览..."),
+            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_LOC_BROWSE,
+        )?;
         let category_list = child(
-            shell.content(),
+            parent,
             w!("SysListView32"),
             "",
             (LVS_REPORT
@@ -110,7 +175,7 @@ impl NativePreinstallDialog {
         );
         insert_category_column(category_list);
         let package_list = child(
-            shell.content(),
+            parent,
             w!("SysListView32"),
             "",
             (LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER.0 | WS_TABSTOP.0) as i32,
@@ -134,6 +199,11 @@ impl NativePreinstallDialog {
             active_category: 0,
             category_list,
             package_list,
+            location_d,
+            location_c,
+            location_custom,
+            location_edit,
+            location_browse,
             auto_select,
             suggested_ids: suggested
                 .iter()
@@ -142,6 +212,7 @@ impl NativePreinstallDialog {
             auto_select_state: Cell::new(u8::MAX),
             selection_write_in_progress: Cell::new(false),
         };
+        dialog.init_location_controls(initial_location);
         dialog.populate_categories();
         dialog.apply_theme();
         dialog.render_active_category();
@@ -211,13 +282,49 @@ impl NativePreinstallDialog {
         self.shell.show_modeless();
     }
 
+    pub unsafe fn handle_command(&mut self, command_id: u16) {
+        match command_id {
+            ID_PREINSTALL_LOC_D | ID_PREINSTALL_LOC_C | ID_PREINSTALL_LOC_CUSTOM => {
+                self.sync_location_controls();
+            }
+            ID_PREINSTALL_LOC_BROWSE => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    let path_text = path.to_string_lossy().into_owned();
+                    let wpath = wide(&path_text);
+                    let _ = SetWindowTextW(self.location_edit, PCWSTR(wpath.as_ptr()));
+                    set_radio_checked(self.location_d, false);
+                    set_radio_checked(self.location_c, false);
+                    set_radio_checked(self.location_custom, true);
+                    self.sync_location_controls();
+                }
+                self.shell.show_modeless();
+            }
+            _ => {}
+        }
+    }
+
     pub unsafe fn take_intent(&mut self) -> Option<PreinstallDialogIntent> {
         match self.shell.take_result()? {
             DialogResult::Primary => {
                 self.sync_active_selection();
-                let packages = self.selected_packages();
+                let location = self.current_location_config();
+                if let Err(error) = location.validate() {
+                    self.shell.relocalize(
+                        &crate::tr!("选择预装应用"),
+                        &crate::tr!("选择预装应用"),
+                        &crate::tr!("自定义安装路径无效：{}", error),
+                        &crate::tr!("确定"),
+                    );
+                    self.shell.show_modeless();
+                    return None;
+                }
+                let mut packages = self.selected_packages();
+                crate::core::local_software_catalog::apply_location_policy(
+                    &mut packages,
+                    &location,
+                );
                 match validate_selected_packages(&packages) {
-                    Ok(()) => Some(PreinstallDialogIntent::Apply(packages)),
+                    Ok(()) => Some(PreinstallDialogIntent::Apply { packages, location }),
                     Err(error) => {
                         self.shell.relocalize(
                             &crate::tr!("选择预装应用"),
@@ -241,22 +348,109 @@ impl NativePreinstallDialog {
         let _ = GetClientRect(self.shell.content(), &mut rect);
         let width = rect.right.max(0);
         let height = rect.bottom.max(0);
-        // “自动勾选”按钮在两个列表下方靠左，和底部的“确定 / 取消”在同一行视线上。
         let button_height = metrics.button_height;
+        let row_gap = scale(8, dpi);
+        let radio_height = scale(26, dpi);
+        let edit_height = metrics.field_height.max(scale(28, dpi));
+        let location_block_height = radio_height + row_gap + edit_height.max(button_height);
+
         let button_width =
             super::layout::fitted_button_width(self.auto_select, dpi, scale(120, dpi)).min(width);
-        let top = 0;
-        let height = (height - button_height - metrics.control_gap).max(0);
+        let bottom_y = (height - button_height).max(0);
+        let list_height =
+            (bottom_y - metrics.control_gap - location_block_height - metrics.control_gap).max(0);
         let _ = MoveWindow(
             self.auto_select,
             0,
-            height + metrics.control_gap,
+            bottom_y,
             button_width,
             button_height,
             true,
         );
+
+        let loc_row1_y = list_height + metrics.control_gap;
+        let loc_d_text = read_window_text(self.location_d);
+        let loc_c_text = read_window_text(self.location_c);
+        let loc_d_w = (measure_text(
+            self.location_d,
+            control_font(self.location_d),
+            &loc_d_text,
+            None,
+        )
+        .width
+            + scale(28, dpi))
+        .min((width * 2 / 3).max(scale(240, dpi)));
+        let loc_c_w = (measure_text(
+            self.location_c,
+            control_font(self.location_c),
+            &loc_c_text,
+            None,
+        )
+        .width
+            + scale(28, dpi))
+        .min((width - loc_d_w - metrics.control_gap).max(0));
+        let _ = MoveWindow(self.location_d, 0, loc_row1_y, loc_d_w, radio_height, true);
+        let _ = MoveWindow(
+            self.location_c,
+            loc_d_w + metrics.control_gap,
+            loc_row1_y,
+            loc_c_w,
+            radio_height,
+            true,
+        );
+
+        let loc_row2_y = loc_row1_y + radio_height + row_gap;
+        let row2_h = edit_height.max(button_height);
+        let custom_text = read_window_text(self.location_custom);
+        let custom_w = (measure_text(
+            self.location_custom,
+            control_font(self.location_custom),
+            &custom_text,
+            None,
+        )
+        .width
+            + scale(28, dpi))
+        .min((width / 3).max(scale(110, dpi)));
+        let browse_w =
+            super::layout::fitted_button_width(self.location_browse, dpi, scale(84, dpi))
+                .min(width / 4);
+        let edit_x = custom_w + row_gap;
+        let edit_w = (width - edit_x - browse_w - row_gap).max(scale(120, dpi));
+        let _ = MoveWindow(
+            self.location_custom,
+            0,
+            loc_row2_y + (row2_h - radio_height) / 2,
+            custom_w,
+            radio_height,
+            true,
+        );
+        let _ = MoveWindow(
+            self.location_edit,
+            edit_x,
+            loc_row2_y + (row2_h - edit_height) / 2,
+            edit_w,
+            edit_height,
+            true,
+        );
+        let _ = MoveWindow(
+            self.location_browse,
+            edit_x + edit_w + row_gap,
+            loc_row2_y + (row2_h - button_height) / 2,
+            browse_w,
+            button_height,
+            true,
+        );
+
+        let top = 0;
         let category_width = scale(180, dpi).min((width / 3).max(scale(120, dpi)));
-        let _ = MoveWindow(self.category_list, 0, top, category_width, height, true);
+        let _ = MoveWindow(
+            self.category_list,
+            0,
+            top,
+            category_width,
+            list_height,
+            true,
+        );
         set_single_column_width(self.category_list);
         let package_x = category_width + metrics.control_gap;
         let package_width = (width - package_x).max(0);
@@ -265,7 +459,7 @@ impl NativePreinstallDialog {
             package_x,
             top,
             package_width,
-            height,
+            list_height,
             true,
         );
         let checkbox_column_width = scale(36, dpi).min(package_width);
@@ -281,6 +475,41 @@ impl NativePreinstallDialog {
             WPARAM(1),
             LPARAM((package_width - checkbox_column_width - scale(4, dpi)).max(0) as isize),
         );
+    }
+
+    unsafe fn init_location_controls(&self, initial: &SoftwareInstallLocationConfig) {
+        set_radio_checked(
+            self.location_d,
+            initial.preference == InstallDrivePreference::PreferDDrive,
+        );
+        set_radio_checked(
+            self.location_c,
+            initial.preference == InstallDrivePreference::ForceCDrive,
+        );
+        set_radio_checked(
+            self.location_custom,
+            initial.preference == InstallDrivePreference::CustomPath,
+        );
+        self.sync_location_controls();
+    }
+
+    unsafe fn sync_location_controls(&self) {
+        let custom = is_radio_checked(self.location_custom);
+        let _ = EnableWindow(self.location_edit, custom);
+    }
+
+    unsafe fn current_location_config(&self) -> SoftwareInstallLocationConfig {
+        let preference = if is_radio_checked(self.location_c) {
+            InstallDrivePreference::ForceCDrive
+        } else if is_radio_checked(self.location_custom) {
+            InstallDrivePreference::CustomPath
+        } else {
+            InstallDrivePreference::PreferDDrive
+        };
+        SoftwareInstallLocationConfig {
+            preference,
+            custom_directory: read_window_text(self.location_edit).trim().to_owned(),
+        }
     }
 
     unsafe fn populate_categories(&mut self) {
@@ -392,7 +621,41 @@ impl NativePreinstallDialog {
         let palette = Palette::system();
         let _ = apply_list_view_theme(self.category_list, palette);
         let _ = apply_list_view_theme(self.package_list, palette);
+        for control in [
+            self.location_d,
+            self.location_c,
+            self.location_custom,
+            self.location_browse,
+            self.auto_select,
+        ] {
+            apply_control_theme(control, palette, NativeControlKind::General);
+        }
+        apply_control_theme(self.location_edit, palette, NativeControlKind::Field);
     }
+}
+
+unsafe fn set_radio_checked(control: HWND, checked: bool) {
+    let _ = SendMessageW(
+        control,
+        BM_SETCHECK,
+        WPARAM(usize::from(checked)),
+        LPARAM(0),
+    );
+}
+
+unsafe fn is_radio_checked(control: HWND) -> bool {
+    SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
+}
+
+unsafe fn read_window_text(control: HWND) -> String {
+    let len = GetWindowTextLengthW(control).max(0) as usize;
+    let mut buf = vec![0_u16; len + 1];
+    let copied = GetWindowTextW(control, &mut buf).max(0) as usize;
+    String::from_utf16_lossy(&buf[..copied])
+}
+
+unsafe fn control_font(control: HWND) -> HFONT {
+    HFONT(SendMessageW(control, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _)
 }
 
 fn changed_category_index(active: usize, selected: isize, category_count: usize) -> Option<usize> {
@@ -584,6 +847,7 @@ mod tests {
             sha256_x86: None,
             md5_nt5: None,
             sha256_nt5: None,
+            custom_spec: None,
         }
     }
 

@@ -1,3 +1,4 @@
+//! 本文件核心作用：正常系统端 core 模块声明与导出（含本地软件仓模块）。
 pub mod advanced_options;
 pub mod app_config;
 pub mod app_update;
@@ -27,6 +28,7 @@ pub mod image_verify;
 pub mod install_config;
 pub mod install_stats;
 pub mod iso;
+pub mod local_software_catalog;
 pub mod native_appx;
 pub(crate) mod native_appx_legacy;
 pub mod native_appx_selection;

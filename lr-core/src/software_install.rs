@@ -1,4 +1,4 @@
-//! Shared v4 software-install selection and silent-command parsing.
+//! 本文件核心作用：两端共享的预装软件选择契约、URL-safe配置编解码、无Shell静默命令解析及四态部署规格校验。
 //!
 //! The catalogue string is never passed to `cmd.exe` or another shell. It is
 //! parsed into a program kind and an argv vector, then executed through the
@@ -14,9 +14,17 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::custom_software_deploy::{
+    sanitize_subdir_name, validate_custom_package_spec, CustomDeployKind, CustomPackageSpec,
+};
+
 const INSTALLER_PLACEHOLDER: &str = "{installer}";
+const INSTALL_DIR_PLACEHOLDER: &str = "{install_dir}";
+pub const PORTABLE_SENTINEL_COMMAND: &str = "__LETRECOVERY_PORTABLE__";
 pub const FIRST_LOGON_INSTALLER_ARGUMENT_PLACEHOLDER: &str =
     "__LETRECOVERY_FIRST_LOGON_INSTALLER__";
+pub const FIRST_LOGON_INSTALL_DIR_ARGUMENT_PLACEHOLDER: &str =
+    "__LETRECOVERY_FIRST_LOGON_INSTALL_DIR__";
 const MAX_TEMPLATE_CHARS: usize = 2_048;
 pub const MAX_SELECTED_SOFTWARE_PACKAGES: usize = 128;
 pub const MAX_SELECTED_SOFTWARE_CONFIG_BYTES: usize = 1024 * 1024;
@@ -30,6 +38,17 @@ fn validation_installer_path(filename: &str) -> PathBuf {
     ))
 }
 
+fn validation_install_dir_path(package: &SelectedSoftwarePackage) -> PathBuf {
+    let raw = package
+        .custom_spec
+        .as_ref()
+        .map(|spec| spec.install_subdir.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(package.name.as_str());
+    let subdir = sanitize_subdir_name(raw, &package.id);
+    PathBuf::from(format!(r"\\?\LetRecoveryTemplate\ProgramFiles\{subdir}"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedSoftwarePackage {
     pub id: String,
@@ -38,6 +57,8 @@ pub struct SelectedSoftwarePackage {
     pub filename: String,
     pub silent_command: String,
     pub requires_admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_spec: Option<CustomPackageSpec>,
 }
 
 pub fn validate_selected_packages(packages: &[SelectedSoftwarePackage]) -> Result<()> {
@@ -50,17 +71,41 @@ pub fn validate_selected_packages(packages: &[SelectedSoftwarePackage]) -> Resul
         validate_token(&package.id, "software id", 128)?;
         validate_text(&package.name, "software name", 256)?;
         validate_filename(&package.filename)?;
+        if let Some(spec) = &package.custom_spec {
+            validate_custom_package_spec(spec)
+                .with_context(|| format!("validate custom deploy spec for {}", package.name))?;
+        }
+        let is_local = package.custom_spec.as_ref().is_some_and(|s| s.is_local);
         let url = Url::parse(&package.download_url).context("parse software download URL")?;
-        if !matches!(url.scheme(), "http" | "https")
+        let allowed_scheme = if is_local {
+            matches!(url.scheme(), "lrlocal" | "http" | "https")
+        } else {
+            matches!(url.scheme(), "http" | "https")
+        };
+        if !allowed_scheme
             || !url.username().is_empty()
             || url.password().is_some()
             || url.host_str().is_none()
         {
-            bail!("software download URL is not an anonymous HTTP(S) URL");
+            bail!("software download URL is not a valid anonymous package URL");
         }
-        let target = validation_installer_path(&package.filename);
-        parse_silent_install_template(&package.silent_command, &target)
-            .with_context(|| format!("validate silent command for {}", package.name))?;
+        let deploy_kind = package
+            .custom_spec
+            .as_ref()
+            .map(|spec| spec.deploy_kind)
+            .unwrap_or(CustomDeployKind::Installer);
+        if deploy_kind != CustomDeployKind::Installer {
+            if package.silent_command.trim() != PORTABLE_SENTINEL_COMMAND {
+                bail!(
+                    "portable package {} must use the portable sentinel command",
+                    package.name
+                );
+            }
+        } else {
+            let target = validation_installer_path(&package.filename);
+            parse_silent_install_template(&package.silent_command, &target)
+                .with_context(|| format!("validate silent command for {}", package.name))?;
+        }
         if !ids.insert(package.id.to_ascii_lowercase()) {
             bail!("selected software id appears more than once");
         }
@@ -150,6 +195,8 @@ pub struct FirstLogonSoftwarePlanEntry {
     pub filename: String,
     pub program: String,
     pub arguments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_spec: Option<CustomPackageSpec>,
 }
 
 pub fn first_logon_plan_bytes(packages: &[SelectedSoftwarePackage]) -> Result<Vec<u8>> {
@@ -157,12 +204,38 @@ pub fn first_logon_plan_bytes(packages: &[SelectedSoftwarePackage]) -> Result<Ve
     let entries = packages
         .iter()
         .map(|package| {
+            let deploy_kind = package
+                .custom_spec
+                .as_ref()
+                .map(|spec| spec.deploy_kind)
+                .unwrap_or(CustomDeployKind::Installer);
+            if deploy_kind != CustomDeployKind::Installer {
+                return Ok(FirstLogonSoftwarePlanEntry {
+                    id: package.id.clone(),
+                    name: package.name.clone(),
+                    filename: package.filename.clone(),
+                    program: "portable".to_owned(),
+                    arguments: Vec::new(),
+                    custom_spec: package.custom_spec.clone(),
+                });
+            }
             let installer = validation_installer_path(&package.filename);
-            let mut parsed = parse_silent_install_template(&package.silent_command, &installer)
-                .with_context(|| format!("render silent command for {}", package.name))?;
+            let install_dir = validation_install_dir_path(package);
+            let install_dir_text = install_dir.to_string_lossy().into_owned();
+            let mut parsed = parse_silent_install_template_with_dir(
+                &package.silent_command,
+                &installer,
+                Some(&install_dir),
+            )
+            .with_context(|| format!("render silent command for {}", package.name))?;
             for argument in &mut parsed.arguments {
                 if paths_equal(argument, &installer) {
                     *argument = FIRST_LOGON_INSTALLER_ARGUMENT_PLACEHOLDER.to_owned();
+                } else if argument.contains(&install_dir_text) {
+                    *argument = argument.replace(
+                        &install_dir_text,
+                        FIRST_LOGON_INSTALL_DIR_ARGUMENT_PLACEHOLDER,
+                    );
                 }
             }
             let program = match parsed.program {
@@ -175,6 +248,7 @@ pub fn first_logon_plan_bytes(packages: &[SelectedSoftwarePackage]) -> Result<Ve
                 filename: package.filename.clone(),
                 program: program.to_owned(),
                 arguments: parsed.arguments,
+                custom_spec: package.custom_spec.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -190,6 +264,7 @@ pub enum SilentCommandError {
     Empty,
     TooLong,
     PlaceholderCount(usize),
+    InstallDirPlaceholderCount(usize),
     UnterminatedQuote,
     EmptyArgumentVector,
     UnsupportedProgram(String),
@@ -204,6 +279,10 @@ impl fmt::Display for SilentCommandError {
             Self::PlaceholderCount(count) => write!(
                 formatter,
                 "silent command must contain exactly one {{installer}} placeholder, found {count}"
+            ),
+            Self::InstallDirPlaceholderCount(count) => write!(
+                formatter,
+                "silent command may contain at most one {{install_dir}} placeholder, found {count}"
             ),
             Self::UnterminatedQuote => {
                 formatter.write_str("silent command has an unterminated quote")
@@ -228,6 +307,14 @@ pub fn parse_silent_install_template(
     template: &str,
     installer_path: &Path,
 ) -> Result<ParsedSilentInstall, SilentCommandError> {
+    parse_silent_install_template_with_dir(template, installer_path, None)
+}
+
+pub fn parse_silent_install_template_with_dir(
+    template: &str,
+    installer_path: &Path,
+    install_dir_path: Option<&Path>,
+) -> Result<ParsedSilentInstall, SilentCommandError> {
     let template = template.trim();
     if template.is_empty() {
         return Err(SilentCommandError::Empty);
@@ -239,9 +326,21 @@ pub fn parse_silent_install_template(
     if placeholder_count != 1 {
         return Err(SilentCommandError::PlaceholderCount(placeholder_count));
     }
+    let install_dir_count = template.matches(INSTALL_DIR_PLACEHOLDER).count();
+    if install_dir_count > 1 {
+        return Err(SilentCommandError::InstallDirPlaceholderCount(
+            install_dir_count,
+        ));
+    }
 
     let installer = installer_path.to_string_lossy();
-    let rendered = template.replace(INSTALLER_PLACEHOLDER, &installer);
+    let default_install_dir = PathBuf::from(r"\\?\LetRecoveryTemplate\ProgramFiles\App");
+    let install_dir = install_dir_path
+        .unwrap_or(default_install_dir.as_path())
+        .to_string_lossy();
+    let rendered = template
+        .replace(INSTALLER_PLACEHOLDER, &installer)
+        .replace(INSTALL_DIR_PLACEHOLDER, &install_dir);
     let mut argv = split_windows_command_line(&rendered)?;
     if argv.is_empty() {
         return Err(SilentCommandError::EmptyArgumentVector);
@@ -393,6 +492,7 @@ mod tests {
             filename: "VMware-tools.exe".to_owned(),
             silent_command: r#""{installer}" /S /v"/qn REBOOT=R""#.to_owned(),
             requires_admin: true,
+            custom_spec: None,
         };
         let encoded = encode_selected_packages(std::slice::from_ref(&package)).unwrap();
         let decoded = decode_selected_packages(&encoded).unwrap();
@@ -412,6 +512,7 @@ mod tests {
             filename: "Tool.exe".to_owned(),
             silent_command: r#""{installer}" /S"#.to_owned(),
             requires_admin: true,
+            custom_spec: None,
         };
         let mut duplicate = package.clone();
         duplicate.id = "TOOL".to_owned();
@@ -432,6 +533,7 @@ mod tests {
             filename: "tool.msi".to_owned(),
             silent_command: r#"msiexec.exe /i "{installer}" /qn"#.to_owned(),
             requires_admin: true,
+            custom_spec: None,
         };
         let bytes = first_logon_plan_bytes(&[package]).unwrap();
         let entries: Vec<FirstLogonSoftwarePlanEntry> = serde_json::from_slice(&bytes).unwrap();
@@ -441,5 +543,58 @@ mod tests {
             .iter()
             .any(|argument| argument == FIRST_LOGON_INSTALLER_ARGUMENT_PLACEHOLDER));
         assert!(!String::from_utf8(bytes).unwrap().contains(r"C:\"));
+    }
+
+    #[test]
+    fn portable_and_install_dir_packages_round_trip_to_first_logon_plan() {
+        use crate::custom_software_deploy::{
+            CustomPackageSpec, InstallDrivePreference, SoftwareInstallLocationConfig,
+        };
+
+        let portable = SelectedSoftwarePackage {
+            id: "local-geek".to_owned(),
+            name: "Geek Uninstaller".to_owned(),
+            download_url: "lrlocal://package/local-geek".to_owned(),
+            filename: "local-geek.exe".to_owned(),
+            silent_command: PORTABLE_SENTINEL_COMMAND.to_owned(),
+            requires_admin: true,
+            custom_spec: Some(CustomPackageSpec {
+                is_local: true,
+                local_relative_path: r"单文件工具\geek.exe".to_owned(),
+                deploy_kind: CustomDeployKind::SingleExePortable,
+                install_subdir: "Geek".to_owned(),
+                shortcut_target_rel: "geek.exe".to_owned(),
+                location_policy: SoftwareInstallLocationConfig {
+                    preference: InstallDrivePreference::PreferDDrive,
+                    custom_directory: String::new(),
+                },
+                ..CustomPackageSpec::default()
+            }),
+        };
+        let inno = SelectedSoftwarePackage {
+            id: "local-inno".to_owned(),
+            name: "InnoTool".to_owned(),
+            download_url: "lrlocal://package/local-inno".to_owned(),
+            filename: "local-inno.exe".to_owned(),
+            silent_command: r#""{installer}" /VERYSILENT /DIR="{install_dir}""#.to_owned(),
+            requires_admin: true,
+            custom_spec: Some(CustomPackageSpec {
+                is_local: true,
+                local_relative_path: r"安装类\setup.exe".to_owned(),
+                deploy_kind: CustomDeployKind::Installer,
+                install_subdir: "InnoTool".to_owned(),
+                ..CustomPackageSpec::default()
+            }),
+        };
+
+        let bytes = first_logon_plan_bytes(&[portable, inno]).unwrap();
+        let entries: Vec<FirstLogonSoftwarePlanEntry> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(entries[0].program, "portable");
+        assert!(entries[0].arguments.is_empty());
+        assert_eq!(entries[1].program, "installer");
+        assert!(entries[1]
+            .arguments
+            .iter()
+            .any(|arg| arg.contains(FIRST_LOGON_INSTALL_DIR_ARGUMENT_PLACEHOLDER)));
     }
 }

@@ -1,3 +1,4 @@
+//! 本文件核心作用：PE端受认证交接配置与预装软件选择解析。
 use anyhow::{anyhow, bail, Context, Result};
 use lr_core::boot_pca::BootPcaMode;
 use lr_core::unattend_account::BuiltInAdministratorOptions;
@@ -2414,6 +2415,7 @@ mod tests {
             filename: "tool.msi".to_owned(),
             silent_command: r#"msiexec.exe /i "{installer}" /qn"#.to_owned(),
             requires_admin: true,
+            custom_spec: None,
         }];
         let encoded = lr_core::software_install::encode_selected_packages(&packages).unwrap();
         let config = ConfigFileManager::deserialize_install_config(&format!(

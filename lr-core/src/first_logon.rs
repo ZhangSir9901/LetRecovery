@@ -1,4 +1,4 @@
-//! Fixed first-logon finalizer shared by Direct and PE installs.
+//! 本文件核心作用：Direct与PE共享的首次登录收尾脚本生成、7-Zip工具暂存、个人资料恢复及四态预装软件部署。
 //!
 //! Windows can suppress SetupComplete.cmd on OEM-key client editions, so Wi-Fi migration and
 //! cleanup run from the built-in unattend FirstLogonCommands path instead. Security UI and curated
@@ -305,6 +305,7 @@ function Invoke-LrBoundedProcess([string]$FilePath, [string[]]$ArgumentList, [in
   if ($null -eq $boundedExitCode) { return 0 }
   return [int]$boundedExitCode
 }
+__LETRECOVERY_CUSTOM_DEPLOY_FUNCTIONS__
 try {
   if (-not $PersonalRestoreAtShell) {
   if (-not [string]::IsNullOrWhiteSpace($builtinAdministratorNameHex)) {
@@ -422,6 +423,11 @@ try {
       for ($attempt = 1; $attempt -le 3 -and -not $installed; $attempt++) {
         try {
           if (-not [System.IO.File]::Exists($installer)) { throw 'installer is missing' }
+          if ([string]$entry.program -eq 'portable') {
+            Deploy-LrPortableEntry $entry $installer $directory $systemVolumeRoot $logPath
+            $installed = $true
+            break
+          }
           if ([string]$entry.program -eq 'installer') {
             $program = $installer
           } elseif ([string]$entry.program -eq 'msiexec') {
@@ -429,10 +435,45 @@ try {
           } else {
             throw 'unsupported program kind'
           }
+          $resolvedAppDir = $null
+          if ($null -ne $entry.custom_spec) {
+            $resolvedAppDir = Resolve-LrTargetAppDirectory $entry $systemVolumeRoot $logPath
+          }
+          $dirPlaceholderReplaced = $false
           $arguments = @($entry.arguments | ForEach-Object {
             $argument = [string]$_
-            if ($argument -eq '__LETRECOVERY_FIRST_LOGON_INSTALLER__') { $installer } else { $argument }
+            if ($argument -eq '__LETRECOVERY_FIRST_LOGON_INSTALLER__') { $installer } elseif ($argument.Contains('__LETRECOVERY_FIRST_LOGON_INSTALL_DIR__')) {
+              $dirPlaceholderReplaced = $true
+              $dirVal = if ([string]::IsNullOrWhiteSpace($resolvedAppDir)) {
+                [System.IO.Path]::Combine($systemVolumeRoot, 'Program Files', (Get-LrSafeSubdirName ([string]$entry.name) ([string]$entry.id)))
+              } else {
+                $resolvedAppDir
+              }
+              if ($argument -eq '__LETRECOVERY_FIRST_LOGON_INSTALL_DIR__') {
+                if ($dirVal.Contains(' ')) { ('"' + $dirVal + '"') } else { $dirVal }
+              } elseif ($argument.StartsWith('/D=', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $argument.Replace('__LETRECOVERY_FIRST_LOGON_INSTALL_DIR__', $dirVal)
+              } else {
+                $quotedDir = if ($dirVal.Contains(' ') -and -not $argument.Contains('"')) { ('"' + $dirVal + '"') } else { $dirVal }
+                $argument.Replace('__LETRECOVERY_FIRST_LOGON_INSTALL_DIR__', $quotedDir)
+              }
+            } else {
+              if ($argument.Contains(' ') -and -not $argument.Contains('"')) { ('"' + $argument + '"') } else { $argument }
+            }
           })
+          if (-not $dirPlaceholderReplaced -and -not [string]::IsNullOrWhiteSpace($resolvedAppDir) -and $null -ne $entry.custom_spec) {
+            $fw = [string]$entry.custom_spec.installer_framework
+            $hasExplicitDir = ($arguments | Where-Object { $_ -match '(?i)^(/DIR=|INSTALLDIR=|/D=)' }).Count -gt 0
+            if (-not $hasExplicitDir) {
+              if ($fw -eq 'inno_setup') {
+                $arguments += ('/DIR="' + $resolvedAppDir + '"')
+              } elseif ($fw -eq 'msi' -and [string]$entry.program -eq 'msiexec') {
+                $arguments += ('INSTALLDIR="' + $resolvedAppDir + '"')
+              } elseif ($fw -eq 'nsis') {
+                $arguments += ('/D=' + $resolvedAppDir)
+              }
+            }
+          }
           if ($arguments.Count -gt 0) {
             $process = Start-Process -FilePath $program -ArgumentList $arguments -WindowStyle Hidden -PassThru
           } else {
@@ -833,6 +874,7 @@ pub fn stage_with_software_shutdown_and_personal_restore_and_builtin(
     std::fs::create_dir_all(&directory)?;
     reject_reparse_or_non_directory(&directory)?;
     verify_staged_software(&directory, packages)?;
+    stage_optional_7z_extractor(&directory, packages)?;
     stage_personal_restore_marker(&directory, personal_restore_session_id)?;
     stage_builtin_transition_secret(
         &directory,
@@ -918,6 +960,58 @@ fn stage_builtin_transition_secret(
     Ok(())
 }
 
+fn stage_optional_7z_extractor(
+    directory: &Path,
+    packages: &[crate::software_install::SelectedSoftwarePackage],
+) -> Result<()> {
+    let needs_extractor = packages.iter().any(|package| {
+        package.custom_spec.as_ref().is_some_and(|spec| {
+            matches!(
+                spec.deploy_kind,
+                crate::custom_software_deploy::CustomDeployKind::ArchivePortable
+                    | crate::custom_software_deploy::CustomDeployKind::FolderPortable
+            )
+        })
+    });
+    if !needs_extractor {
+        return Ok(());
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return Ok(());
+    };
+    let Some(exe_dir) = exe_path.parent() else {
+        return Ok(());
+    };
+    let candidates = [exe_dir.join("bin").join("7z_cli"), exe_dir.join("bin")];
+    let Some(source_dir) = candidates.into_iter().find(|dir| {
+        ["7z.exe", "7z.dll"].iter().all(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| {
+                m.is_file() && !m.file_type().is_symlink() && !metadata_is_reparse_point(&m)
+            })
+        })
+    }) else {
+        log::warn!(
+            "[FIRST_LOGON] 7z_cli not found near executable; non-zip portable archives may fail"
+        );
+        return Ok(());
+    };
+    let tools_dir = directory.join("Tools").join("7z");
+    std::fs::create_dir_all(&tools_dir)?;
+    reject_reparse_or_non_directory(&tools_dir)?;
+    for name in ["7z.exe", "7z.dll"] {
+        let src = source_dir.join(name);
+        let dst = tools_dir.join(name);
+        let bytes = std::fs::read(&src)?;
+        let temporary =
+            crate::scoped_temp_file::ScopedTempFile::create_in(&tools_dir, "lr-7z", "bin", &bytes)?;
+        temporary.persist_replace(&dst)?;
+        if std::fs::read(&dst)?.len() != bytes.len() {
+            anyhow::bail!("staged 7z extractor readback mismatch for {name}");
+        }
+    }
+    Ok(())
+}
+
 fn rendered_script(
     packages: &[crate::software_install::SelectedSoftwarePackage],
     automation_shutdown_on_terminal: bool,
@@ -949,6 +1043,10 @@ fn rendered_script(
         anyhow::bail!("built-in Administrator transition requires both account identities");
     }
     Ok(SCRIPT
+        .replace(
+            "__LETRECOVERY_CUSTOM_DEPLOY_FUNCTIONS__",
+            crate::custom_software_deploy::powershell_custom_deploy_functions(),
+        )
         .replace("__LETRECOVERY_SOFTWARE_PLAN_BASE64__", &encoded)
         .replace(
             "__LETRECOVERY_AUTOMATION_SHUTDOWN_ON_TERMINAL__",
@@ -4134,6 +4232,7 @@ mod tests {
             filename: "7z.exe".into(),
             silent_command: "\"{installer}\" /S".into(),
             requires_admin: true,
+            custom_spec: None,
         };
         let second_package = crate::software_install::SelectedSoftwarePackage {
             id: "bandizip".into(),
@@ -4142,6 +4241,7 @@ mod tests {
             filename: "bandizip.exe".into(),
             silent_command: "\"{installer}\" /S".into(),
             requires_admin: true,
+            custom_spec: None,
         };
         let session_id = "0123456789abcdef0123456789abcdef";
         let temporary_oobe_account =

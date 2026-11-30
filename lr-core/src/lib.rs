@@ -1,4 +1,4 @@
-//! LetRecovery 两端（PE端 / 正常系统端）共享核心库。
+//! 本文件核心作用：LetRecovery 两端（PE端 / 正常系统端）共享核心库入口与模块导出。
 //!
 //! 目标：逐步收纳两端重复的核心模块，消除复制粘贴。
 //! 当前已收纳：
@@ -19,6 +19,7 @@ pub mod branding;
 pub mod cached_artifact;
 pub mod command;
 pub mod custom_install;
+pub mod custom_software_deploy;
 pub mod data_staging;
 pub mod defender_removal;
 pub mod diskpart;

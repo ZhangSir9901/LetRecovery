@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生安装执行后端，负责本地与在线预装软件暂存、镜像释放及PE交接。
 //! Production side-effect backend for the native direct-install executor.
 //!
 //! The phase ordering and fail-closed gates live in `native_install_executor`;
@@ -1767,6 +1768,62 @@ impl ProductionInstallBackend {
             let percentage = u8::try_from(index.saturating_mul(100) / packages.len().max(1))
                 .unwrap_or(99)
                 .min(99);
+            if package
+                .custom_spec
+                .as_ref()
+                .is_some_and(|spec| spec.is_local)
+            {
+                reporter.report(InstallExecutionEvent::Progress {
+                    phase: progress_phase,
+                    percentage,
+                    detail: crate::tr!("正在准备本地软件 {}", package.name),
+                });
+                let staged = (|| {
+                    let root = crate::core::local_software_catalog::executable_custom_apps_root()
+                        .ok_or_else(|| {
+                        anyhow::anyhow!("custom_apps directory path unavailable")
+                    })?;
+                    crate::core::local_software_catalog::stage_local_package(
+                        &root,
+                        package,
+                        destination,
+                    )
+                })();
+                let completed_percentage =
+                    u8::try_from((index + 1).saturating_mul(100) / packages.len().max(1))
+                        .unwrap_or(99)
+                        .min(99);
+                match staged {
+                    Ok(written) => {
+                        total = total.checked_add(written).ok_or_else(|| {
+                            InstallBackendError::new(
+                                "preinstalled_software_size_overflow",
+                                "staged local software sizes overflow u64",
+                            )
+                        })?;
+                        downloaded.push(package.clone());
+                        reporter.report(InstallExecutionEvent::Progress {
+                            phase: progress_phase,
+                            percentage: completed_percentage,
+                            detail: format!("已准备本地软件 {}", package.name),
+                        });
+                    }
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        log::warn!(
+                            "[PREINSTALL SOFTWARE] local package={} status=skipped detail={detail}",
+                            package.id
+                        );
+                        failures.push(format!("{}:local_stage:{detail}", package.id));
+                        reporter.report(InstallExecutionEvent::Progress {
+                            phase: progress_phase,
+                            percentage: completed_percentage,
+                            detail: format!("已跳过准备失败的本地软件 {}", package.name),
+                        });
+                    }
+                }
+                continue;
+            }
             reporter.report(InstallExecutionEvent::Progress {
                 phase: progress_phase,
                 percentage,
@@ -8095,6 +8152,7 @@ mod tests {
                 filename: "missing.exe".into(),
                 silent_command: "\"{installer}\" /S".into(),
                 requires_admin: true,
+                custom_spec: None,
             },
             lr_core::software_install::SelectedSoftwarePackage {
                 id: "available".into(),
@@ -8103,6 +8161,7 @@ mod tests {
                 filename: "ok.exe".into(),
                 silent_command: "\"{installer}\" /S".into(),
                 requires_admin: true,
+                custom_spec: None,
             },
         ];
         let destination = lr_core::scoped_temp_file::ScopedTempDir::create_in(
@@ -8167,6 +8226,7 @@ mod tests {
             filename: "missing.exe".into(),
             silent_command: "\"{installer}\" /S".into(),
             requires_admin: true,
+            custom_spec: None,
         };
         let mut install_intent = intent(InstallMode::ViaPe);
         install_intent.options.unattended_install = true;

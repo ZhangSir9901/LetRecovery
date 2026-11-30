@@ -1,0 +1,78 @@
+# 本文件核心作用：一键同步上游 NORMAL-EX/LetRecovery 最新代码至 main 分支并自动合并验证更新 custom 定制分支。
+name: Sync Upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      trigger_release:
+        description: "同步合并成功后自动触发 Custom Build and Release 云打包"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync main and merge into custom
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/NORMAL-EX/LetRecovery.git || true
+          git fetch upstream main
+          git fetch origin main custom
+
+          git checkout -B main origin/main
+          git merge --ff-only upstream/main
+          git push origin main
+
+          git checkout -B custom origin/custom
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "custom 分支已包含最新上游提交，无需合并。"
+          else
+            git merge main --no-edit -m "chore: 同步上游 NORMAL-EX/LetRecovery 最新更新"
+          fi
+
+      - name: Setup Rust 1.88
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: rustfmt, clippy, rust-src
+
+      - name: Verify merged workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked
+          cargo test -p lr-core --locked
+          cargo test -p letrecovery-pe --locked --features non-elevated-tests
+          cargo test -p LetRecovery --locked --features non-elevated-tests
+
+      - name: Push updated custom branch and trigger release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGER_RELEASE: ${{ inputs.trigger_release }}
+        run: |
+          set -euo pipefail
+          git push origin custom
+          if [ "$TRIGGER_RELEASE" = "true" ]; then
+            gh workflow run custom-release.yml --ref custom
+            echo "已触发 Custom Build and Release 自动构建发布。"
+          fi

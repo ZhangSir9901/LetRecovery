@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生系统安装页面纯决策控制器，负责安装意图与高级选项合法性校验。
 //! Pure decision boundary for the native system-install page.
 //!
 //! The controller validates a snapshot and returns an intent. It deliberately
@@ -1008,6 +1009,7 @@ mod tests {
             filename: "7z.exe".into(),
             silent_command: "\"{installer}\" /S".into(),
             requires_admin: true,
+            custom_spec: None,
         };
         let mut state = base_state();
         state

@@ -1,3 +1,4 @@
+//! 本文件核心作用：系统安装高级选项配置及离线应用边界（含预装软件安装位置策略）。
 //! Advanced installation options and their offline application boundary.
 
 use anyhow::Context;
@@ -93,6 +94,8 @@ pub struct AdvancedOptions {
     /// as a long-lived preference.
     #[serde(skip)]
     pub preinstalled_software: Vec<lr_core::software_install::SelectedSoftwarePackage>,
+    #[serde(default)]
+    pub software_install_location: lr_core::custom_software_deploy::SoftwareInstallLocationConfig,
     /// UI preference for the separately presented VMware Tools entry. The native window resolves
     /// it to an ordinary selected package only after positive VMware and live-catalogue checks.
     #[serde(skip)]

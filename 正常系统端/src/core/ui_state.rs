@@ -1,3 +1,4 @@
+//! 本文件核心作用：安装页面与高级选项界面状态数据结构及持久化偏好模型。
 use lr_core::boot_pca::BootPcaMode;
 use lr_core::software_install::SelectedSoftwarePackage;
 use lr_core::unattend_account::BuiltInAdministratorOptions;
@@ -59,6 +60,11 @@ pub struct AdvancedOptionsData {
     /// not persisted because a later catalogue may reuse neither the URL nor the silent command.
     #[serde(skip)]
     pub preinstalled_software: Vec<SelectedSoftwarePackage>,
+    #[serde(
+        default,
+        skip_serializing_if = "lr_core::custom_software_deploy::SoftwareInstallLocationConfig::is_default"
+    )]
+    pub software_install_location: lr_core::custom_software_deploy::SoftwareInstallLocationConfig,
     /// Separate VMware Tools option. Unchecked by default and never persisted, so users opt in
     /// for each session. The runtime catalogue and positive VMware detection still gate visibility
     /// and execution, so it can never install a server package on non-VMware hardware.
@@ -208,6 +214,8 @@ impl Default for AdvancedOptionsData {
             disable_device_encryption: true,
             remove_uwp_apps: false,
             preinstalled_software: Vec::new(),
+            software_install_location:
+                lr_core::custom_software_deploy::SoftwareInstallLocationConfig::default(),
             install_vmware_tools: false,
             // This is an intent default only. `apply_runtime_defaults` immediately captures the
             // current connected profile into session-only fields, or clears the intent when no
@@ -499,6 +507,7 @@ impl From<&AdvancedOptionsData> for super::advanced_options::AdvancedOptions {
             disable_device_encryption: value.disable_device_encryption,
             remove_uwp_apps: value.remove_uwp_apps,
             preinstalled_software: value.preinstalled_software.clone(),
+            software_install_location: value.software_install_location.clone(),
             install_vmware_tools: value.install_vmware_tools,
             migrate_wifi: value.migrate_wifi,
             wifi_profile_xml: value.wifi_profile_xml.clone(),

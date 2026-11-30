@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生系统安装执行边界，编排Direct与ViaPE有序阶段计划及进度/取消状态。
 //! Execution boundary for native system-install intents.
 //!
 //! This module deliberately keeps Win32 controls away from disk mutation.  It
@@ -867,6 +868,7 @@ mod tests {
                 filename: "setup.exe".into(),
                 silent_command: "{installer} /S".into(),
                 requires_admin: true,
+                custom_spec: None,
             },
         );
     }

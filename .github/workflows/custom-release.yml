@@ -1,0 +1,341 @@
+# 本文件核心作用：自动拉取上游公开底包、编译自用定制版双端程序、注入7-Zip解压内核与custom_apps目录模板并发布GitHub Release。
+name: Custom Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release 标签(留空=用当天UTC日期,如 2026.11.30)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: custom-build-and-release
+  cancel-in-progress: false
+
+env:
+  LR_BRAND_FEATURE_SELF_UPDATE: "0"
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Pin build timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - name: Setup Rust 1.88
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: rustfmt, clippy, rust-src
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            正常系统端
+            PE端
+
+      - name: Verify Rust workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked --features "LetRecovery/non-elevated-tests,letrecovery-pe/non-elevated-tests" -- -D warnings -A clippy::uninlined_format_args
+          cargo test --workspace --no-run --locked --features "LetRecovery/non-elevated-tests,letrecovery-pe/non-elevated-tests"
+          cargo test -p lr-core --locked
+          cargo test -p letrecovery-pe --locked --features non-elevated-tests
+          cargo test -p LetRecovery --locked --features non-elevated-tests
+
+      - name: Determine release tag
+        id: tag
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:REQUESTED_TAG.Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $epoch = [int64]$env:SOURCE_DATE_EPOCH
+            $dateStr = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString(
+              'yyyy.M.d', [Globalization.CultureInfo]::InvariantCulture)
+            $tag = "$dateStr-custom"
+          }
+          & git check-ref-format "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Invalid Release tag: $tag"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Custom Release Tag: $tag (build epoch $env:SOURCE_DATE_EPOCH)"
+
+      - name: Build system-side exe (LetRecovery.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\.github\scripts\build-win7-normal.ps1
+
+      - name: Build PE-side exe (LetRecoveryPE.exe)
+        shell: bash
+        working-directory: PE端
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+
+      - name: Download public upstream release package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download --repo NORMAL-EX/LetRecovery --pattern "LetRecovery.7z" --dir .
+          ls -lh LetRecovery.7z
+
+      - name: Extract upstream package into pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pkg
+          7z x LetRecovery.7z -opkg -y >/dev/null
+          test -f "pkg/LetRecovery.exe" || { echo "底包缺少 LetRecovery.exe"; exit 1; }
+          test -f "pkg/bin/pe/LetRecovery_PE.wim" || { echo "底包缺少 bin/pe/LetRecovery_PE.wim"; exit 1; }
+
+      - name: Normalize pkg/config.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\.github\scripts\normalize-release-config.ps1 `
+            -PackageConfigPath .\pkg\config.json `
+            -RequirePeEntries
+
+      - name: Strip runtime junk from package
+        shell: bash
+        run: |
+          set -euo pipefail
+          find pkg -type f \( \
+            -iname '*.log' -o \
+            -iname '*.dmp' -o \
+            -iname 'GHOSTERR.TXT' -o \
+            -iname 'ghstwarn.txt' -o \
+            -iname '*.tmp' -o \
+            -iname 'Thumbs.db' -o \
+            -iname '.DS_Store' -o \
+            -iname '*.swp' \
+          \) -print -delete
+          rm -f pkg/bin/release-manifest.json
+
+      - name: Synchronize Windows 7 drivers, languages, easter egg and offreg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $win7Src = "assets\release\bin\drivers"
+          $win7Dst = "pkg\bin\drivers"
+          New-Item -ItemType Directory -Force -Path $win7Dst | Out-Null
+          foreach ($family in @("usb3", "nvme")) {
+            $t = Join-Path $win7Dst $family
+            if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }
+            Copy-Item -LiteralPath (Join-Path $win7Src $family) -Destination $t -Recurse
+          }
+          & ".github\scripts\test-windows7-drivers.ps1" -Root $win7Dst -LockFile "docs\WINDOWS7_DRIVERS.lock.json"
+
+          $langDst = "pkg\bin\lang"
+          New-Item -ItemType Directory -Force -Path $langDst | Out-Null
+          Copy-Item -Path "assets\release\lang\*.json" -Destination $langDst -Force
+
+          Copy-Item -LiteralPath "assets\release\bin\dprk_easter_egg.mp3" -Destination "pkg\bin\dprk_easter_egg.mp3" -Force
+          Copy-Item -LiteralPath "assets\release\bin\offreg.dll" -Destination "pkg\bin\offreg.dll" -Force
+
+      - name: Bundle 7-Zip CLI extractor into pkg/bin/7z_cli
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sevenZipDir = "C:\Program Files\7-Zip"
+          $destDir = "pkg\bin\7z_cli"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          foreach ($f in @("7z.exe", "7z.dll")) {
+            $src = Join-Path $sevenZipDir $f
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+              throw "Missing 7-Zip binary on runner: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $destDir $f) -Force
+          }
+          Write-Host "Bundled 7z_cli into $destDir"
+
+      - name: Replace system-side exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="target/x86_64-win7-windows-msvc/release/LetRecovery.exe"
+          test -f "$src" || { echo "找不到编译产物 LetRecovery.exe"; exit 1; }
+          cp -f "$src" "pkg/LetRecovery.exe"
+          find "pkg" -maxdepth 1 -type f -iname '*.exe' ! -iname 'LetRecovery.exe' -delete
+
+      - name: Inject PE-side exe and 7z_cli into WIM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wim = "pkg\bin\pe\LetRecovery_PE.wim"
+          $mount = Join-Path $env:RUNNER_TEMP "wimmount"
+          New-Item -ItemType Directory -Force -Path $mount | Out-Null
+          dism /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"$mount"
+          if ($LASTEXITCODE -ne 0) { throw "DISM mount failed" }
+          try {
+            $peExe = @("PE端\target\release\LetRecoveryPE.exe", "target\release\LetRecoveryPE.exe") |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $peExe) { throw "找不到编译产物 LetRecoveryPE.exe" }
+            $dst = Join-Path $mount "Program Files\LetRecoveryPE\LetRecoveryPE.exe"
+            Copy-Item -Force $peExe $dst
+
+            $capabilityPath = Join-Path $mount "Program Files\LetRecoveryPE\handoff-capabilities.txt"
+            $capabilityText = "source-image-verified-v1`r`nscattered-staging-v1`r`npe-network-v1`r`ninstall-report-v1`r`n"
+            [IO.File]::WriteAllBytes($capabilityPath, [Text.Encoding]::ASCII.GetBytes($capabilityText))
+
+            Copy-Item -LiteralPath "assets\release\bin\offreg.dll" -Destination (Join-Path $mount "Program Files\LetRecoveryPE\offreg.dll") -Force
+            $legacyOpenGl = Join-Path $mount "Program Files\LetRecoveryPE\opengl32.dll"
+            if (Test-Path -LiteralPath $legacyOpenGl) { Remove-Item -LiteralPath $legacyOpenGl -Force }
+
+            $pe7zDst = Join-Path $mount "Program Files\LetRecoveryPE\bin\7z_cli"
+            New-Item -ItemType Directory -Force -Path $pe7zDst | Out-Null
+            Copy-Item -Path "pkg\bin\7z_cli\*" -Destination $pe7zDst -Force
+
+            $langDst = Join-Path $mount "Program Files\LetRecoveryPE\lang"
+            New-Item -ItemType Directory -Force -Path $langDst | Out-Null
+            Copy-Item -Path "assets\release\lang\*.json" -Destination $langDst -Force
+
+            $peTemp = Join-Path $mount "Users\Default\AppData\Local\Temp"
+            New-Item -ItemType Directory -Force -Path $peTemp | Out-Null
+          } catch {
+            dism /Unmount-Image /MountDir:"$mount" /Discard | Out-Null
+            throw
+          }
+          dism /Unmount-Image /MountDir:"$mount" /Commit
+          if ($LASTEXITCODE -ne 0) { throw "DISM commit unmount failed" }
+
+      - name: Initialize custom_apps workspace skeleton
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $apps = "pkg\custom_apps"
+          foreach ($dir in @("安装类", "解压便携类", "单文件工具", "免安装目录")) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $apps $dir) | Out-Null
+          }
+          $guide = @"
+          LetRecovery 自用四态离线软件仓 (custom_apps) 使用说明
+          ======================================================
+
+          只需将你常用的软件放入本目录下对应文件夹，重启软件即可在：
+          【系统安装】->【高级选项】->【选择预装应用】中直接勾选，并在新系统首次进入桌面时全自动部署！
+
+          四个分类目录说明：
+          1. 安装类\       放入 .exe / .msi 安装包（程序会自动识别 Inno/NSIS/MSI/WiX 静默参数）
+          2. 解压便携类\   放入 .7z / .zip / .rar 压缩包（自动解压到目标盘 Program Files 并自动剥离多余套娃目录，创建桌面+开始菜单快捷方式）
+          3. 单文件工具\   放入单个绿色 .exe（如 Geek.exe，会自动建独立文件夹防配置污染并创建桌面快捷方式）
+          4. 免安装目录\   放入已经解压好的整个软件文件夹（自动打包带入新系统并创建快捷方式）
+
+          安装位置说明：
+          - 在“选择预装应用”弹窗底部可直接选择：
+            * 默认装到 D 盘 (D:\Program Files\<软件名>) —— 新系统若无本地固定 D 盘会自动安全回退到 C:\Program Files
+            * 装到 C 盘 (C:\Program Files\<软件名>)
+            * 自定义目录 (手动输入或点击“浏览...”选择)
+
+          高级自定义（可选）：
+          - 复制同目录下的 catalog.example.json 重命名为 catalog.json，可为单个软件自定义：
+            静默参数(silent_command)、安装子目录(install_subdir)、单独指定路径(override_install_dir)、
+            快捷方式主程序(shortcut_target_rel)及导入绿化注册表(optional_reg_rel)。
+          "@
+          [IO.File]::WriteAllText((Join-Path $apps "使用说明.txt"), $guide, [System.Text.UTF8Encoding]::new($true))
+
+          $exampleJson = @'
+          {
+            "items": [
+              {
+                "id": "example-installer",
+                "name": "示例安装器(重命名本文件为catalog.json生效)",
+                "category": "定制安装合集",
+                "local_relative_path": "安装类\\ExampleSetup.exe",
+                "deploy_kind": "installer",
+                "silent_command": "\"{installer}\" /VERYSILENT /NORESTART /DIR=\"{install_dir}\"",
+                "install_subdir": "ExampleApp"
+              },
+              {
+                "id": "example-portable",
+                "name": "示例压缩便携软件",
+                "category": "便携工具合集",
+                "local_relative_path": "解压便携类\\ExamplePortable.7z",
+                "deploy_kind": "archive_portable",
+                "install_subdir": "ExamplePortable",
+                "shortcut_target_rel": "bin\\Example.exe",
+                "shortcut_name": "示例便携工具",
+                "create_desktop_shortcut": true,
+                "create_start_menu_shortcut": true
+              }
+            ]
+          }
+          '@
+          [IO.File]::WriteAllText((Join-Path $apps "catalog.example.json"), $exampleJson, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Verify release tree cleanliness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\.github\scripts\assert-release-tree-clean.ps1 -Root pkg
+
+      - name: Pack release archive and SHA-256
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "LetRecovery-Custom-$($env:RELEASE_TAG).7z"
+          Push-Location pkg
+          try {
+            & 7z a -t7z -mx=7 -mmt=on "..\$archive" *
+            if ($LASTEXITCODE -ne 0) { throw "7z archive failed" }
+          } finally {
+            Pop-Location
+          }
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -FilePath "$archive.sha256" -Encoding ASCII
+          "archive=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Built $archive (SHA-256: $hash)"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = "LetRecovery-Custom-$($env:RELEASE_TAG).7z"
+          $shaFile = "$archive.sha256"
+          $notes = @"
+          ### LetRecovery 自用定制版 ($($env:RELEASE_TAG))
+
+          #### 定制亮点
+          - **本地四态离线软件仓 (`custom_apps/`)**：支持安装型(`.exe`/`.msi`)、压缩包便携型(`.7z`/`.zip`/`.rar`)、单文件绿色工具(`.exe`)、免安装文件夹四类软件零配置自动识别与首次登录静默部署。
+          - **安装位置自由切换**：选择预装应用窗口支持选择 **默认装到 D 盘 (`D:\Program Files`，无固定 D 盘自动回退 C 盘)**、**装到 C 盘** 或 **自定义目录**。
+          - **防覆盖保护**：已关闭官方自更新覆盖通道，可通过工作流 `Sync Upstream` 一键同步上游 `NORMAL-EX/LetRecovery` 最新特性并自动打包。
+          "@
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exists = $false
+          & gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            & gh release upload $env:RELEASE_TAG $archive $shaFile --clobber
+          } else {
+            & gh release create $env:RELEASE_TAG $archive $shaFile --title "LetRecovery 自用定制版 $($env:RELEASE_TAG)" --notes-file $notesPath
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release" }

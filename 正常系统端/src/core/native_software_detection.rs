@@ -1,3 +1,4 @@
+//! 本文件核心作用：只读检测目标系统已安装软件列表并与软件目录做交集匹配。
 //! Read-only installed-software detection for the system-install application picker.
 //!
 //! The live system is queried through HKLM. An offline target is inspected by temporarily loading
@@ -234,6 +235,7 @@ mod tests {
             sha256_x86: None,
             md5_nt5: None,
             sha256_nt5: None,
+            custom_spec: None,
         }
     }
 
