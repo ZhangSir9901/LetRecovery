@@ -970,6 +970,7 @@ fn stage_optional_7z_extractor(
                 spec.deploy_kind,
                 crate::custom_software_deploy::CustomDeployKind::ArchivePortable
                     | crate::custom_software_deploy::CustomDeployKind::FolderPortable
+                    | crate::custom_software_deploy::CustomDeployKind::SmartAuto
             )
         })
     });

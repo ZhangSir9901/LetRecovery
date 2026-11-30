@@ -6,7 +6,7 @@
 //! implementations. Desktop-to-PE staging includes both regular image files
 //! and session-isolated XP/2003 text-mode source directories.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -664,6 +664,182 @@ fn software_download_progress(
         .saturating_add(within)
         / count)
         .min(99) as u8
+}
+
+fn resolve_lanzou_with_retries(
+    share_url: &str,
+    extraction_code: &str,
+) -> anyhow::Result<crate::download::lanzou::ResolvedLanzouDownload> {
+    let mut last_error = None;
+    for attempt in 1..=PREINSTALLED_SOFTWARE_DOWNLOAD_ATTEMPTS {
+        match crate::download::lanzou::resolve_lanzou_share(share_url, extraction_code) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => {
+                let text = format!("{err:#}");
+                let fatal = text.contains("风控")
+                    || text.contains("acw_sc__v2")
+                    || text.contains("提取码错误")
+                    || text.contains("密码");
+                last_error = Some(err);
+                if fatal || attempt >= PREINSTALLED_SOFTWARE_DOWNLOAD_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(PREINSTALLED_SOFTWARE_RETRY_DELAY);
+            }
+        }
+    }
+    Err(last_error.expect("at least one attempt ran"))
+}
+
+fn deduplicate_resolved_filename(raw_name: &str, id: &str, used: &mut BTreeSet<String>) -> String {
+    let sanitized = lr_core::lanzou_parser::sanitize_resolved_filename(raw_name, id);
+    if used.insert(sanitized.to_ascii_lowercase()) {
+        return sanitized;
+    }
+    let prefixed =
+        lr_core::lanzou_parser::sanitize_resolved_filename(&format!("{id}_{sanitized}"), id);
+    if used.insert(prefixed.to_ascii_lowercase()) {
+        return prefixed;
+    }
+    for seq in 2..=99 {
+        let candidate = lr_core::lanzou_parser::sanitize_resolved_filename(
+            &format!("{id}_{seq}_{sanitized}"),
+            id,
+        );
+        if used.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    prefixed
+}
+
+#[cfg(not(test))]
+struct PreinstallAria2Session {
+    runtime: tokio::runtime::Runtime,
+    aria2: crate::download::aria2::Aria2Manager,
+}
+
+#[cfg(not(test))]
+impl PreinstallAria2Session {
+    fn try_start() -> Option<Self> {
+        let runtime = tokio::runtime::Runtime::new().ok()?;
+        let threads = crate::core::app_config::AppConfig::load()
+            .download_threads
+            .max(1);
+        match runtime
+            .block_on(crate::download::aria2::Aria2Manager::start_with_download_threads(threads))
+        {
+            Ok(aria2) => Some(Self { runtime, aria2 }),
+            Err(err) => {
+                log::warn!("[PREINSTALL SOFTWARE] aria2 启动失败，将改用单线程回退下载: {err:#}");
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_file(
+        &mut self,
+        url: &str,
+        destination_dir: &Path,
+        filename: &str,
+        display_name: &str,
+        headers: Option<Vec<String>>,
+        package_index: usize,
+        package_count: usize,
+        progress_phase: InstallExecutionPhase,
+        reporter: &mut dyn InstallExecutionReporter,
+        cancellation: &dyn InstallCancellation,
+    ) -> Result<u64, InstallBackendError> {
+        use crate::download::aria2::DownloadStatus;
+        let save_dir_str = destination_dir.to_string_lossy().into_owned();
+        let gid = self
+            .runtime
+            .block_on(self.aria2.add_download_with_headers(
+                url,
+                &save_dir_str,
+                Some(filename),
+                headers,
+            ))
+            .map_err(|e| InstallBackendError::new("aria2_add_download", format!("{e:#}")))?;
+
+        let mut consecutive_errors = 0_u8;
+        let mut last_percentage =
+            u8::try_from(package_index.saturating_mul(100) / package_count.max(1))
+                .unwrap_or(99)
+                .min(99);
+        loop {
+            if cancellation.is_cancelled() {
+                let _ = self.runtime.block_on(self.aria2.cancel(&gid));
+                return Err(InstallBackendError::new(
+                    "cancelled",
+                    "preinstalled software download was cancelled",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            match self.runtime.block_on(self.aria2.get_status(&gid)) {
+                Ok(progress) => {
+                    consecutive_errors = 0;
+                    match progress.status {
+                        DownloadStatus::Error(msg) => {
+                            return Err(InstallBackendError::new("aria2_transfer_error", msg));
+                        }
+                        DownloadStatus::Complete => {
+                            let final_path = destination_dir.join(filename);
+                            let meta = std::fs::symlink_metadata(&final_path).map_err(|e| {
+                                InstallBackendError::new(
+                                    "inspect_preinstalled_software_file",
+                                    format!("{e}"),
+                                )
+                            })?;
+                            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
+                                return Err(InstallBackendError::new(
+                                    "preinstalled_software_readback_mismatch",
+                                    format!("aria2 completed with invalid file for {display_name}"),
+                                ));
+                            }
+                            return Ok(meta.len());
+                        }
+                        DownloadStatus::Active
+                        | DownloadStatus::Waiting
+                        | DownloadStatus::Paused => {
+                            let pct = software_download_progress(
+                                package_index,
+                                package_count,
+                                progress.completed_length,
+                                (progress.total_length > 0).then_some(progress.total_length),
+                            );
+                            if pct > last_percentage || progress.download_speed > 0 {
+                                last_percentage = pct.max(last_percentage);
+                                let speed_mb = progress.download_speed as f64 / 1_048_576.0;
+                                reporter.report(InstallExecutionEvent::Progress {
+                                    phase: progress_phase,
+                                    percentage: last_percentage,
+                                    detail: format!(
+                                        "正在多线程下载 {} ({:.1} MB/s)",
+                                        display_name, speed_mb
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 10 {
+                        return Err(InstallBackendError::new(
+                            "aria2_status_error",
+                            format!("{err:#}"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        let _ = self.runtime.block_on(self.aria2.shutdown());
+    }
 }
 
 /// Resolve the boot mode for a direct install without collapsing an unknown
@@ -1758,6 +1934,11 @@ impl ProductionInstallBackend {
         let mut total = 0_u64;
         let mut downloaded = Vec::with_capacity(packages.len());
         let mut failures = Vec::new();
+        let mut used_filenames: BTreeSet<String> = BTreeSet::new();
+
+        #[cfg(not(test))]
+        let mut aria2_session = PreinstallAria2Session::try_start();
+
         for (index, package) in packages.iter().enumerate() {
             if cancellation.is_cancelled() {
                 return Err(InstallBackendError::new(
@@ -1801,6 +1982,7 @@ impl ProductionInstallBackend {
                                 "staged local software sizes overflow u64",
                             )
                         })?;
+                        used_filenames.insert(package.filename.to_ascii_lowercase());
                         downloaded.push(package.clone());
                         reporter.report(InstallExecutionEvent::Progress {
                             phase: progress_phase,
@@ -1824,12 +2006,112 @@ impl ProductionInstallBackend {
                 }
                 continue;
             }
+
+            let mut effective_package = package.clone();
+            let mut custom_headers: Vec<String> = Vec::new();
+            if lr_core::lanzou_parser::is_lanzou_url(&effective_package.download_url) {
+                reporter.report(InstallExecutionEvent::Progress {
+                    phase: progress_phase,
+                    percentage,
+                    detail: crate::tr!("正在解析蓝奏云链接 {}", package.name),
+                });
+                let code = effective_package
+                    .custom_spec
+                    .as_ref()
+                    .map(|s| s.extraction_code.as_str())
+                    .unwrap_or("");
+                match resolve_lanzou_with_retries(&effective_package.download_url, code) {
+                    Ok(resolved) => {
+                        let unique_name = deduplicate_resolved_filename(
+                            &resolved.filename,
+                            &effective_package.id,
+                            &mut used_filenames,
+                        );
+                        effective_package.download_url = resolved.final_url;
+                        effective_package.filename = unique_name;
+                        custom_headers = resolved.headers;
+                    }
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        log::warn!(
+                            "[PREINSTALL SOFTWARE] lanzou resolve failed package={} status=skipped detail={detail}",
+                            package.id
+                        );
+                        failures.push(format!("{}:lanzou_resolve:{detail}", package.id));
+                        let completed_percentage =
+                            u8::try_from((index + 1).saturating_mul(100) / packages.len().max(1))
+                                .unwrap_or(99)
+                                .min(99);
+                        reporter.report(InstallExecutionEvent::Progress {
+                            phase: progress_phase,
+                            percentage: completed_percentage,
+                            detail: format!("已跳过解析失败的蓝奏云软件 {}", package.name),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                used_filenames.insert(effective_package.filename.to_ascii_lowercase());
+            }
+
             reporter.report(InstallExecutionEvent::Progress {
                 phase: progress_phase,
                 percentage,
                 detail: crate::tr!("正在下载 {}", package.name),
             });
-            let path = destination.join(&package.filename);
+            let path = destination.join(&effective_package.filename);
+
+            #[cfg(not(test))]
+            let mut aria2_written: Option<Result<u64, InstallBackendError>> = None;
+            #[cfg(not(test))]
+            if let Some(session) = aria2_session.as_mut() {
+                let res = session.download_file(
+                    &effective_package.download_url,
+                    destination,
+                    &effective_package.filename,
+                    &effective_package.name,
+                    (!custom_headers.is_empty()).then_some(custom_headers.clone()),
+                    index,
+                    packages.len(),
+                    progress_phase,
+                    reporter,
+                    cancellation,
+                );
+                match res {
+                    Ok(bytes) => aria2_written = Some(Ok(bytes)),
+                    Err(err) if err.code == "cancelled" => return Err(err),
+                    Err(err) => {
+                        log::warn!(
+                            "[PREINSTALL SOFTWARE] aria2 下载 {} 失败，尝试直连 HTTP 重试: {}",
+                            effective_package.name,
+                            err.detail
+                        );
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+
+            #[cfg(not(test))]
+            if let Some(Ok(written)) = aria2_written {
+                total = total.checked_add(written).ok_or_else(|| {
+                    InstallBackendError::new(
+                        "preinstalled_software_size_overflow",
+                        "downloaded software sizes overflow u64",
+                    )
+                })?;
+                downloaded.push(effective_package);
+                let completed_percentage =
+                    u8::try_from((index + 1).saturating_mul(100) / packages.len().max(1))
+                        .unwrap_or(99)
+                        .min(99);
+                reporter.report(InstallExecutionEvent::Progress {
+                    phase: progress_phase,
+                    percentage: completed_percentage,
+                    detail: format!("已下载 {}", package.name),
+                });
+                continue;
+            }
+
             let mut final_result = None;
             for attempt in 1..=PREINSTALLED_SOFTWARE_DOWNLOAD_ATTEMPTS {
                 if cancellation.is_cancelled() {
@@ -1844,8 +2126,13 @@ impl ProductionInstallBackend {
                         .create_new(true)
                         .open(&path)
                         .map_err(|error| Self::error("create_preinstalled_software_file", error))?;
-                    let mut response = client
-                        .get(&package.download_url)
+                    let mut req = client.get(&effective_package.download_url);
+                    for hdr in &custom_headers {
+                        if let Some((k, v)) = hdr.split_once(':') {
+                            req = req.header(k.trim(), v.trim());
+                        }
+                    }
+                    let mut response = req
                         .send()
                         .and_then(reqwest::blocking::Response::error_for_status)
                         .map_err(|error| Self::error("download_preinstalled_software", error))?;
@@ -1987,7 +2274,7 @@ impl ProductionInstallBackend {
                     "downloaded software sizes overflow u64",
                 )
             })?;
-            downloaded.push(package.clone());
+            downloaded.push(effective_package);
             let completed_percentage =
                 u8::try_from((index + 1).saturating_mul(100) / packages.len().max(1))
                     .unwrap_or(99)
@@ -1997,6 +2284,10 @@ impl ProductionInstallBackend {
                 percentage: completed_percentage,
                 detail: format!("已下载 {}", package.name),
             });
+        }
+        #[cfg(not(test))]
+        if let Some(session) = aria2_session.take() {
+            session.shutdown();
         }
         reporter.report(InstallExecutionEvent::Progress {
             phase: progress_phase,

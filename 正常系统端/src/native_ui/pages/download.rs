@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生在线下载与常用软件页面控件（含“管理我的软件”配置入口）。
 //! Native online-resource page controls.
 //!
 //! This module only turns Win32 notifications into user intents.  Fetching the
@@ -34,6 +35,7 @@ pub const ID_REFRESH: u16 = 5_006;
 pub const ID_DOWNLOAD: u16 = 5_007;
 pub const ID_INSTALL: u16 = 5_008;
 pub const ID_SOFTWARE_CATEGORIES: u16 = 5_009;
+pub const ID_MANAGE_SOFTWARE: u16 = 5_010;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DownloadTab {
@@ -112,6 +114,7 @@ pub enum DownloadIntent {
     SelectTab(DownloadTab),
     BrowseSaveFolder,
     RefreshCatalogue,
+    ManageSoftware,
     DownloadSelected,
     InstallSelected,
 }
@@ -126,6 +129,7 @@ pub struct DownloadLabels<'a> {
     pub save_path: &'a str,
     pub browse: &'a str,
     pub refresh: &'a str,
+    pub manage_software: &'a str,
     pub download: &'a str,
     pub install: &'a str,
 }
@@ -221,6 +225,7 @@ pub struct DownloadPage {
     pub save_path: HWND,
     pub browse: HWND,
     pub refresh: HWND,
+    pub manage_software: HWND,
     pub download: HWND,
     pub install: HWND,
     selected_tab: DownloadTab,
@@ -312,6 +317,13 @@ impl DownloadPage {
             BS_OWNERDRAW | WS_TABSTOP.0 as i32,
             ID_REFRESH,
         )?;
+        let manage_software = child(
+            parent,
+            w!("BUTTON"),
+            labels.manage_software,
+            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
+            ID_MANAGE_SOFTWARE,
+        )?;
         let download = child(
             parent,
             w!("BUTTON"),
@@ -336,6 +348,7 @@ impl DownloadPage {
             save_path,
             browse,
             refresh,
+            manage_software,
             download,
             install,
             selected_tab: DownloadTab::SystemImage,
@@ -381,6 +394,7 @@ impl DownloadPage {
         set_text(self.save_path_label, labels.save_path);
         set_text(self.browse, labels.browse);
         set_text(self.refresh, labels.refresh);
+        set_text(self.manage_software, labels.manage_software);
         set_text(self.download, labels.download);
         set_text(self.install, labels.install);
         update_columns(self.resources, labels);
@@ -449,6 +463,7 @@ impl DownloadPage {
             ID_TAB_SOFTWARE => Some(DownloadIntent::SelectTab(DownloadTab::Software)),
             ID_BROWSE => Some(DownloadIntent::BrowseSaveFolder),
             ID_REFRESH => Some(DownloadIntent::RefreshCatalogue),
+            ID_MANAGE_SOFTWARE => Some(DownloadIntent::ManageSoftware),
             ID_DOWNLOAD => Some(DownloadIntent::DownloadSelected),
             ID_INSTALL => Some(DownloadIntent::InstallSelected),
             _ => None,
@@ -587,12 +602,23 @@ impl DownloadPage {
             false,
         );
 
-        let action_width = s(112).min((width - gap * 2) / 3).max(0);
+        let action_width = s(96).min((width - gap * 3) / 4).max(0);
+        let manage_width =
+            crate::native_ui::layout::fitted_button_width(self.manage_software, dpi, s(132))
+                .min((width - action_width * 3 - gap * 3).max(action_width));
         let _ = MoveWindow(
             self.refresh,
             rect.x,
             vertical.actions_y,
             action_width,
+            button_height,
+            false,
+        );
+        let _ = MoveWindow(
+            self.manage_software,
+            rect.x + action_width + gap,
+            vertical.actions_y,
+            manage_width,
             button_height,
             false,
         );
@@ -636,6 +662,7 @@ impl DownloadPage {
         for control in self.tabs.iter().copied().chain([
             self.browse,
             self.refresh,
+            self.manage_software,
             self.download,
             self.install,
         ]) {
@@ -671,6 +698,7 @@ impl DownloadPage {
             self.save_path,
             self.browse,
             self.refresh,
+            self.manage_software,
             self.download,
             self.install,
         ])

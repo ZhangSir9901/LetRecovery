@@ -6,18 +6,302 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use lr_core::custom_software_deploy::{
     copy_plain_file_verified, infer_remote_installer_framework, pack_directory_to_store_zip,
-    sanitize_subdir_name, CustomDeployKind, CustomPackageSpec, InstallerFrameworkHint,
-    SoftwareInstallLocationConfig,
+    sanitize_subdir_name, CustomDeployKind, CustomPackageSpec, CustomSourceKind,
+    InstallerFrameworkHint, SoftwareInstallLocationConfig,
 };
+use lr_core::download_integrity::validate_download_url;
+use lr_core::lanzou_parser::{is_lanzou_url, sanitize_resolved_filename};
 use lr_core::software_install::{SelectedSoftwarePackage, PORTABLE_SENTINEL_COMMAND};
 
 use crate::download::config::{OnlineSoftware, SoftwareCategory};
 
 pub const CUSTOM_APPS_DIR_NAME: &str = "custom_apps";
+pub const USER_SOURCES_FILE_NAME: &str = "user_sources.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSoftwareEntry {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    pub url: String,
+    #[serde(default)]
+    pub extraction_code: String,
+    #[serde(default = "default_smart_auto")]
+    pub deploy_kind: CustomDeployKind,
+    #[serde(default)]
+    pub custom_silent_args: String,
+    #[serde(default)]
+    pub shortcut_target_rel: String,
+    #[serde(default = "default_true")]
+    pub create_desktop_shortcut: bool,
+    #[serde(default = "default_true")]
+    pub create_start_menu_shortcut: bool,
+    #[serde(default)]
+    pub file_size_hint: String,
+}
+
+fn default_smart_auto() -> CustomDeployKind {
+    CustomDeployKind::SmartAuto
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSoftwareSourcesConfig {
+    #[serde(default = "default_true")]
+    pub include_official_source: bool,
+    #[serde(default)]
+    pub items: Vec<UserSoftwareEntry>,
+}
+
+impl Default for UserSoftwareSourcesConfig {
+    fn default() -> Self {
+        Self {
+            include_official_source: true,
+            items: Vec::new(),
+        }
+    }
+}
+
+pub fn ensure_executable_custom_apps_dirs() -> Result<PathBuf> {
+    let root = executable_custom_apps_root()
+        .ok_or_else(|| anyhow::anyhow!("无法定位 custom_apps 目录路径"))?;
+    for folder in [
+        &root,
+        &root.join("安装类"),
+        &root.join("解压便携类"),
+        &root.join("单文件工具"),
+        &root.join("免安装目录"),
+    ] {
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("创建目录 {} 失败", folder.display()))?;
+    }
+    Ok(root)
+}
+
+pub fn load_executable_user_sources() -> UserSoftwareSourcesConfig {
+    let Some(root) = executable_custom_apps_root() else {
+        return UserSoftwareSourcesConfig::default();
+    };
+    load_user_sources_from_root(&root)
+}
+
+pub fn load_user_sources_from_root(root: &Path) -> UserSoftwareSourcesConfig {
+    let path = root.join(USER_SOURCES_FILE_NAME);
+    if !path.is_file() {
+        return UserSoftwareSourcesConfig::default();
+    }
+    match std::fs::read_to_string(&path)
+        .with_context(|| format!("read {}", path.display()))
+        .and_then(|raw| {
+            serde_json::from_str::<UserSoftwareSourcesConfig>(&raw)
+                .with_context(|| format!("parse {}", path.display()))
+        }) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            log::warn!("[USER_SOURCES] 解析失败，使用空配置: {error:#}");
+            UserSoftwareSourcesConfig::default()
+        }
+    }
+}
+
+pub fn save_executable_user_sources(config: &UserSoftwareSourcesConfig) -> Result<()> {
+    let root = ensure_executable_custom_apps_dirs()?;
+    save_user_sources_to_root(&root, config)
+}
+
+pub fn save_user_sources_to_root(root: &Path, config: &UserSoftwareSourcesConfig) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let target = root.join(USER_SOURCES_FILE_NAME);
+    let tmp = root.join(format!(
+        "{USER_SOURCES_FILE_NAME}.tmp.{}",
+        std::process::id()
+    ));
+    let json = serde_json::to_string_pretty(config).context("序列化 user_sources.json 失败")?;
+    std::fs::write(&tmp, json.as_bytes())
+        .with_context(|| format!("写入 {} 失败", tmp.display()))?;
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::rename(&tmp, &target)
+        .with_context(|| format!("原子替换 {} 失败", target.display()))?;
+    Ok(())
+}
+
+pub fn scan_all_custom_software_categories() -> (Vec<SoftwareCategory>, bool) {
+    let user_sources = load_executable_user_sources();
+    let mut categories = build_user_configured_categories(&user_sources);
+    categories.extend(scan_executable_custom_apps());
+    (categories, user_sources.include_official_source)
+}
+
+pub fn build_user_configured_categories(
+    config: &UserSoftwareSourcesConfig,
+) -> Vec<SoftwareCategory> {
+    let mut used_ids = BTreeSet::new();
+    let mut used_filenames = BTreeSet::new();
+    let mut grouped: Vec<(String, Vec<OnlineSoftware>)> = Vec::new();
+
+    for entry in &config.items {
+        let name = entry.name.trim();
+        let url_trimmed = entry.url.trim();
+        if name.is_empty() || url_trimmed.is_empty() {
+            continue;
+        }
+        if validate_download_url(url_trimmed, true).is_err() {
+            log::warn!(
+                "[USER_SOURCES] 跳过无效链接条目 name={} url={}",
+                name,
+                url_trimmed
+            );
+            continue;
+        }
+        let is_lanzou = is_lanzou_url(url_trimmed);
+        let source_kind = if is_lanzou {
+            CustomSourceKind::Lanzou
+        } else {
+            CustomSourceKind::DirectUrl
+        };
+        let id = allocate_unique_id(&entry.id, name, &mut used_ids);
+        let raw_filename = if is_lanzou {
+            format!("{id}.lanzou.pkg")
+        } else {
+            let candidate = url_trimmed
+                .split(['?', '#'])
+                .next()
+                .and_then(|base| base.rsplit('/').next())
+                .filter(|seg| !seg.is_empty() && seg.contains('.'))
+                .unwrap_or("");
+            if candidate.is_empty() {
+                format!("{id}.pkg")
+            } else {
+                sanitize_resolved_filename(candidate, &id)
+            }
+        };
+        let staged_filename = allocate_unique_filename(&raw_filename, &id, &mut used_filenames);
+        let custom_args = entry.custom_silent_args.trim().to_owned();
+        let (silent_command, framework, deploy_kind) = match entry.deploy_kind {
+            CustomDeployKind::Installer => {
+                let cmd = if !custom_args.is_empty() {
+                    if custom_args.contains("{installer}") {
+                        custom_args.clone()
+                    } else {
+                        format!("\"{{installer}}\" {custom_args}")
+                    }
+                } else if staged_filename.to_ascii_lowercase().ends_with(".msi") {
+                    r#"msiexec.exe /i "{installer}" /qn /norestart"#.to_owned()
+                } else {
+                    r#""{installer}" /S"#.to_owned()
+                };
+                let fw = infer_remote_installer_framework(&staged_filename, &cmd);
+                (cmd, fw, CustomDeployKind::Installer)
+            }
+            other => (
+                PORTABLE_SENTINEL_COMMAND.to_owned(),
+                InstallerFrameworkHint::Generic,
+                other,
+            ),
+        };
+
+        let code = entry.extraction_code.trim().to_owned();
+        let source_badge = if is_lanzou {
+            if code.is_empty() {
+                "蓝奏云"
+            } else {
+                "蓝奏云(密码)"
+            }
+        } else {
+            "直链"
+        };
+        let size_badge = if entry.file_size_hint.trim().is_empty() {
+            source_badge.to_owned()
+        } else {
+            format!("{source_badge} · {}", entry.file_size_hint.trim())
+        };
+        let subdir = sanitize_subdir_name(name, &id);
+        let description = match deploy_kind {
+            CustomDeployKind::SmartAuto => {
+                format!("{source_badge} · 下载后智能识别安装包/解压便携/单文件")
+            }
+            CustomDeployKind::Installer => format!("{source_badge} · 静默安装包"),
+            CustomDeployKind::ArchivePortable => format!("{source_badge} · 压缩包绿色解压部署"),
+            CustomDeployKind::SingleExePortable => format!("{source_badge} · 单文件工具归档"),
+            CustomDeployKind::FolderPortable => format!("{source_badge} · 目录便携部署"),
+        };
+
+        let software = OnlineSoftware {
+            id: id.clone(),
+            name: name.to_owned(),
+            description,
+            update_date: String::new(),
+            file_size: size_badge,
+            version: Some(match deploy_kind {
+                CustomDeployKind::SmartAuto => "智能安装".to_owned(),
+                CustomDeployKind::Installer => "安装包".to_owned(),
+                CustomDeployKind::ArchivePortable => "压缩便携".to_owned(),
+                CustomDeployKind::SingleExePortable => "单文件".to_owned(),
+                CustomDeployKind::FolderPortable => "目录便携".to_owned(),
+            }),
+            icon_url: None,
+            download_url: url_trimmed.to_owned(),
+            download_url_x86: None,
+            download_url_nt5: None,
+            filename: staged_filename,
+            silent_command: Some(silent_command),
+            requires_admin: true,
+            vm_tools: false,
+            md5: None,
+            sha256: None,
+            md5_x86: None,
+            sha256_x86: None,
+            md5_nt5: None,
+            sha256_nt5: None,
+            custom_spec: Some(CustomPackageSpec {
+                is_local: false,
+                source_kind,
+                extraction_code: code,
+                custom_silent_args: custom_args,
+                local_relative_path: String::new(),
+                deploy_kind,
+                installer_framework: framework,
+                install_subdir: subdir,
+                override_install_dir: String::new(),
+                shortcut_target_rel: entry.shortcut_target_rel.trim().to_owned(),
+                shortcut_name: name.to_owned(),
+                create_desktop_shortcut: entry.create_desktop_shortcut,
+                create_start_menu_shortcut: entry.create_start_menu_shortcut,
+                optional_reg_rel: String::new(),
+                location_policy: SoftwareInstallLocationConfig::default(),
+            }),
+        };
+
+        let cat_name = if entry.category.trim().is_empty() {
+            "我的装机软件".to_owned()
+        } else {
+            entry.category.trim().to_owned()
+        };
+        if let Some((_, list)) = grouped.iter_mut().find(|(n, _)| n == &cat_name) {
+            list.push(software);
+        } else {
+            grouped.push((cat_name, vec![software]));
+        }
+    }
+
+    grouped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, items))| SoftwareCategory {
+            id: format!("user-source-{idx}"),
+            name,
+            description: "由“管理我的软件”可视化配置的蓝奏云或直链软件".to_owned(),
+            items,
+        })
+        .collect()
+}
 
 #[derive(Debug, Deserialize)]
 struct LocalCatalogFile {
@@ -374,6 +658,9 @@ fn build_catalog_item(
         sha256_nt5: None,
         custom_spec: Some(CustomPackageSpec {
             is_local: true,
+            source_kind: CustomSourceKind::Local,
+            extraction_code: String::new(),
+            custom_silent_args: String::new(),
             local_relative_path: rel_norm,
             deploy_kind: kind,
             installer_framework: framework,
@@ -424,6 +711,15 @@ fn build_auto_software_entry(
                 return None;
             }
         }
+        CustomDeployKind::SmartAuto => {
+            if meta.is_file() {
+                if meta.len() == 0 {
+                    return None;
+                }
+            } else if !meta.is_dir() || !directory_contains_executable(path) {
+                return None;
+            }
+        }
     }
 
     let display_name = path
@@ -466,6 +762,9 @@ fn build_auto_software_entry(
         sha256_nt5: None,
         custom_spec: Some(CustomPackageSpec {
             is_local: true,
+            source_kind: CustomSourceKind::Local,
+            extraction_code: String::new(),
+            custom_silent_args: String::new(),
             local_relative_path: rel_str.to_owned(),
             deploy_kind: kind,
             installer_framework: framework,
@@ -533,11 +832,11 @@ fn describe_kind_payload(
                 original_exe,
             )
         }
-        CustomDeployKind::FolderPortable => (
+        CustomDeployKind::FolderPortable | CustomDeployKind::SmartAuto => (
             format!("{id}.lrdir.zip"),
             PORTABLE_SENTINEL_COMMAND.to_owned(),
             InstallerFrameworkHint::Generic,
-            "本地免安装目录 (自动归档带入新系统并创建快捷方式)".to_owned(),
+            "本地智能/目录软件 (自动部署并创建快捷方式)".to_owned(),
             String::new(),
         ),
     }
@@ -698,6 +997,9 @@ pub fn apply_location_policy(
         } else {
             package.custom_spec = Some(CustomPackageSpec {
                 is_local: false,
+                source_kind: CustomSourceKind::DirectUrl,
+                extraction_code: String::new(),
+                custom_silent_args: String::new(),
                 local_relative_path: String::new(),
                 deploy_kind: CustomDeployKind::Installer,
                 installer_framework: infer_remote_installer_framework(
@@ -933,5 +1235,63 @@ mod tests {
             categories[0].items[0].silent_command.as_deref(),
             Some(r#""{installer}" /CUSTOM_SILENT"#)
         );
+    }
+
+    #[test]
+    fn saves_loads_and_builds_lanzou_and_direct_user_sources() {
+        let temp = ScopedTempDir::create_in(&std::env::temp_dir(), "lr-user-src").unwrap();
+        let root = temp.path().join("custom_apps");
+        let config = UserSoftwareSourcesConfig {
+            include_official_source: false,
+            items: vec![
+                UserSoftwareEntry {
+                    id: String::new(),
+                    name: "微信".to_owned(),
+                    category: "日常办公".to_owned(),
+                    url: "https://wwp.lanzouv.com/iWeChat".to_owned(),
+                    extraction_code: "6688".to_owned(),
+                    deploy_kind: CustomDeployKind::SmartAuto,
+                    custom_silent_args: String::new(),
+                    shortcut_target_rel: String::new(),
+                    create_desktop_shortcut: true,
+                    create_start_menu_shortcut: true,
+                    file_size_hint: "180 MB".to_owned(),
+                },
+                UserSoftwareEntry {
+                    id: String::new(),
+                    name: "Everything".to_owned(),
+                    category: "装机必备".to_owned(),
+                    url: "https://www.voidtools.com/Everything-1.4.1.1026.x64-Setup.exe".to_owned(),
+                    extraction_code: String::new(),
+                    deploy_kind: CustomDeployKind::Installer,
+                    custom_silent_args: "/S".to_owned(),
+                    shortcut_target_rel: String::new(),
+                    create_desktop_shortcut: true,
+                    create_start_menu_shortcut: true,
+                    file_size_hint: String::new(),
+                },
+            ],
+        };
+
+        save_user_sources_to_root(&root, &config).unwrap();
+        let reloaded = load_user_sources_from_root(&root);
+        assert_eq!(reloaded, config);
+        assert!(!reloaded.include_official_source);
+
+        let categories = build_user_configured_categories(&reloaded);
+        assert_eq!(categories.len(), 2);
+        let wechat = &categories[0].items[0];
+        assert_eq!(wechat.name, "微信");
+        let spec = wechat.custom_spec.as_ref().unwrap();
+        assert_eq!(spec.source_kind, CustomSourceKind::Lanzou);
+        assert_eq!(spec.extraction_code, "6688");
+        assert_eq!(spec.deploy_kind, CustomDeployKind::SmartAuto);
+
+        let selected: Vec<SelectedSoftwarePackage> = categories
+            .iter()
+            .flat_map(|c| c.items.iter())
+            .filter_map(NativeDownloadController::selected_package)
+            .collect();
+        validate_selected_packages(&selected).unwrap();
     }
 }

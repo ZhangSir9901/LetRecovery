@@ -1,3 +1,4 @@
+//! 本文件核心作用：正常系统端原生 Win32 界面模块声明与导出（含可视化自用软件库弹窗）。
 //! Native Win32 frontend.
 //!
 //! This module owns only presentation and user intent. Destructive operations remain in the
@@ -13,6 +14,7 @@ mod pages;
 pub mod preinstall_dialog;
 mod redraw;
 mod scrollbar_compositor;
+pub mod software_manager_dialog;
 mod syscolor_hook;
 mod theme;
 pub mod tool_dialogs;

@@ -40,6 +40,7 @@ pub mod install_handoff;
 pub mod install_log_handoff;
 pub mod install_source_lock;
 pub mod install_stats;
+pub mod lanzou_parser;
 pub mod offline_appx;
 pub mod offline_international;
 pub mod offline_update_control;

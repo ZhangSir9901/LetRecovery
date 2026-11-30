@@ -60,6 +60,16 @@ pub enum CustomDeployKind {
     ArchivePortable,
     SingleExePortable,
     FolderPortable,
+    SmartAuto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomSourceKind {
+    Local,
+    #[default]
+    DirectUrl,
+    Lanzou,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +86,12 @@ pub enum InstallerFrameworkHint {
 pub struct CustomPackageSpec {
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default)]
+    pub source_kind: CustomSourceKind,
+    #[serde(default)]
+    pub extraction_code: String,
+    #[serde(default)]
+    pub custom_silent_args: String,
     #[serde(default)]
     pub local_relative_path: String,
     #[serde(default)]
@@ -104,6 +120,9 @@ impl Default for CustomPackageSpec {
     fn default() -> Self {
         Self {
             is_local: false,
+            source_kind: CustomSourceKind::DirectUrl,
+            extraction_code: String::new(),
+            custom_silent_args: String::new(),
             local_relative_path: String::new(),
             deploy_kind: CustomDeployKind::Installer,
             installer_framework: InstallerFrameworkHint::Generic,
@@ -121,6 +140,16 @@ impl Default for CustomPackageSpec {
 
 pub fn validate_custom_package_spec(spec: &CustomPackageSpec) -> Result<()> {
     spec.location_policy.validate()?;
+    if spec.extraction_code.chars().count() > 64
+        || spec.extraction_code.chars().any(|ch| ch.is_control())
+    {
+        bail!("extraction_code contains invalid characters or is too long");
+    }
+    if spec.custom_silent_args.chars().count() > 240
+        || spec.custom_silent_args.chars().any(|ch| ch.is_control())
+    {
+        bail!("custom_silent_args contains invalid characters or is too long");
+    }
     if spec.is_local || !spec.local_relative_path.is_empty() {
         validate_relative_subpath(&spec.local_relative_path, "local_relative_path", false)?;
     }
@@ -755,6 +784,135 @@ function New-LrShortcut([string]$ShortcutPath, [string]$TargetExe, [string]$LogP
   }
 }
 
+function Get-LrExeInstallerFramework([string]$ExePath) {
+  $fw = 'none'
+  try {
+    $fs = [System.IO.File]::OpenRead($ExePath)
+    try {
+      $bufSize = 524288
+      $headBytes = New-Object byte[] ([int][Math]::Min($fs.Length, [long]$bufSize))
+      $readHead = $fs.Read($headBytes, 0, $headBytes.Length)
+      $text = [System.Text.Encoding]::ASCII.GetString($headBytes, 0, $readHead)
+      if ($fs.Length -gt $bufSize) {
+        $tailStart = [Math]::Max([long]$readHead, $fs.Length - [long]$bufSize)
+        [void]$fs.Seek($tailStart, [System.IO.SeekOrigin]::Begin)
+        $tailBytes = New-Object byte[] ([int]($fs.Length - $tailStart))
+        $readTail = $fs.Read($tailBytes, 0, $tailBytes.Length)
+        $text = $text + "`n" + [System.Text.Encoding]::ASCII.GetString($tailBytes, 0, $readTail)
+      }
+      if ($text.IndexOf('Inno Setup', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return 'inno_setup'
+      }
+      if ($text.IndexOf('Nullsoft.NSIS', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $text.IndexOf('NullsoftInst', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return 'nsis'
+      }
+      if ($text.IndexOf('WixBurn', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return 'wix_burn'
+      }
+      if ($text.IndexOf('InstallShield', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return 'installshield'
+      }
+    } finally {
+      $fs.Dispose()
+    }
+  } catch {}
+  $fileName = [System.IO.Path]::GetFileNameWithoutExtension($ExePath)
+  if ($fileName -match '(?i)(setup|install|installer)') {
+    return 'generic_setup'
+  }
+  return $fw
+}
+
+function Split-LrSilentArgs([string]$RawArgs) {
+  $result = New-Object 'System.Collections.Generic.List[string]'
+  if ([string]::IsNullOrWhiteSpace($RawArgs)) { return @() }
+  $sb = New-Object System.Text.StringBuilder
+  $inQuotes = $false
+  for ($i = 0; $i -lt $RawArgs.Length; $i++) {
+    $ch = $RawArgs[$i]
+    if ($ch -eq '"') {
+      $inQuotes = -not $inQuotes
+      [void]$sb.Append($ch)
+    } elseif ([char]::IsWhiteSpace($ch) -and -not $inQuotes) {
+      if ($sb.Length -gt 0) {
+        $result.Add($sb.ToString())
+        [void]$sb.Clear()
+      }
+    } else {
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($sb.Length -gt 0) { $result.Add($sb.ToString()) }
+  return @($result.ToArray())
+}
+
+function Invoke-LrDetectedInstaller($Entry, [string]$InstallerFile, [string]$Framework, [string]$AppDir, [string]$LogPath) {
+  $spec = $Entry.custom_spec
+  $customArgs = if ($null -ne $spec -and -not [string]::IsNullOrWhiteSpace([string]$spec.custom_silent_args)) {
+    ([string]$spec.custom_silent_args).Trim()
+  } else {
+    ''
+  }
+  $program = $InstallerFile
+  $argsList = New-Object 'System.Collections.Generic.List[string]'
+
+  if ($Framework -eq 'msi' -or $InstallerFile -match '(?i)\.msi$') {
+    $program = [System.IO.Path]::Combine($env:SystemRoot, 'System32', 'msiexec.exe')
+    $argsList.Add('/i')
+    $argsList.Add(('"' + $InstallerFile + '"'))
+    if (-not [string]::IsNullOrWhiteSpace($customArgs)) {
+      foreach ($tok in (Split-LrSilentArgs $customArgs)) { $argsList.Add($tok) }
+    } else {
+      $argsList.Add('/qn')
+      $argsList.Add('/norestart')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
+      $hasDir = ($argsList | Where-Object { $_ -match '(?i)^INSTALLDIR=' }).Count -gt 0
+      if (-not $hasDir) { $argsList.Add(('INSTALLDIR="' + $AppDir + '"')) }
+    }
+  } else {
+    if (-not [string]::IsNullOrWhiteSpace($customArgs)) {
+      foreach ($tok in (Split-LrSilentArgs $customArgs)) {
+        $expanded = if ($tok.Contains('{install_dir}')) { $tok.Replace('{install_dir}', $AppDir) } else { $tok }
+        $argsList.Add($expanded)
+      }
+    } elseif ($Framework -eq 'inno_setup') {
+      $argsList.Add('/VERYSILENT')
+      $argsList.Add('/SUPPRESSMSGBOXES')
+      $argsList.Add('/NORESTART')
+      $argsList.Add('/SP-')
+    } elseif ($Framework -eq 'nsis') {
+      $argsList.Add('/S')
+    } elseif ($Framework -eq 'wix_burn') {
+      $argsList.Add('/quiet')
+      $argsList.Add('/norestart')
+    } elseif ($Framework -eq 'installshield') {
+      $argsList.Add('/s')
+      $argsList.Add('/v"/qn /norestart"')
+    } else {
+      $argsList.Add('/S')
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
+      $hasExplicitDir = ($argsList | Where-Object { $_ -match '(?i)^(/DIR=|INSTALLDIR=|/D=)' }).Count -gt 0
+      if (-not $hasExplicitDir) {
+        if ($Framework -eq 'inno_setup') {
+          $argsList.Add(('/DIR="' + $AppDir + '"'))
+        } elseif ($Framework -eq 'nsis') {
+          $argsList.Add(('/D=' + $AppDir))
+        }
+      }
+    }
+  }
+
+  [System.IO.File]::AppendAllText($LogPath, ("Smart installer: starting id={0} fw={1} file={2}`r`n" -f $Entry.id, $Framework, $InstallerFile))
+  $ec = Invoke-LrBoundedProcess $program ($argsList.ToArray()) 1800000 ('Smart installer ' + [string]$Entry.id)
+  if (@(0, 1641, 3010) -notcontains $ec) {
+    throw ('smart installer exit code {0}' -f $ec)
+  }
+  [System.IO.File]::AppendAllText($LogPath, ("Smart installer: completed id={0} fw={1} exit={2}`r`n" -f $Entry.id, $Framework, $ec))
+}
+
 function Deploy-LrPortableEntry($Entry, [string]$PayloadFile, [string]$ScriptsDirectory, [string]$SystemVolumeRoot, [string]$LogPath) {
   $spec = $Entry.custom_spec
   if ($null -eq $spec) { throw 'portable entry missing custom_spec' }
@@ -768,18 +926,34 @@ function Deploy-LrPortableEntry($Entry, [string]$PayloadFile, [string]$ScriptsDi
   $stageDir = ($appDir + '.lr_stage_' + [guid]::NewGuid().ToString('N'))
   $backupDir = ($appDir + '.lr_bak_' + [guid]::NewGuid().ToString('N'))
   $tempExtract = $null
+  $effectiveKind = $kind
   try {
     [void][System.IO.Directory]::CreateDirectory($stageDir)
-    if ($kind -eq 'single_exe_portable') {
+    if ($effectiveKind -eq 'smart_auto') {
+      if ($PayloadFile -match '(?i)\.msi$') {
+        Invoke-LrDetectedInstaller $Entry $PayloadFile 'msi' $appDir $LogPath
+        return
+      } elseif ($PayloadFile -match '(?i)\.exe$') {
+        $detectedFw = Get-LrExeInstallerFramework $PayloadFile
+        if ($detectedFw -ne 'none') {
+          Invoke-LrDetectedInstaller $Entry $PayloadFile $detectedFw $appDir $LogPath
+          return
+        }
+        $effectiveKind = 'single_exe_portable'
+      } else {
+        $effectiveKind = 'archive_portable'
+      }
+    }
+    if ($effectiveKind -eq 'single_exe_portable') {
       $exeName = if (-not [string]::IsNullOrWhiteSpace([string]$spec.shortcut_target_rel)) {
         [System.IO.Path]::GetFileName(([string]$spec.shortcut_target_rel).Trim())
       } else {
-        [string]$Entry.filename
+        [System.IO.Path]::GetFileName($PayloadFile)
       }
-      if ([string]::IsNullOrWhiteSpace($exeName)) { $exeName = [System.IO.Path]::GetFileName($PayloadFile) }
+      if ([string]::IsNullOrWhiteSpace($exeName)) { $exeName = [string]$Entry.filename }
       $destExe = [System.IO.Path]::Combine($stageDir, $exeName)
       [System.IO.File]::Copy($PayloadFile, $destExe, $true)
-    } elseif ($kind -eq 'archive_portable' -or $kind -eq 'folder_portable') {
+    } elseif ($effectiveKind -eq 'archive_portable' -or $effectiveKind -eq 'folder_portable') {
       $tempExtract = [System.IO.Path]::Combine($ScriptsDirectory, ('lr_extract_' + [guid]::NewGuid().ToString('N')))
       [void][System.IO.Directory]::CreateDirectory($tempExtract)
       $sevenZip = [System.IO.Path]::Combine($ScriptsDirectory, 'Tools', '7z', '7z.exe')
@@ -800,6 +974,26 @@ function Deploy-LrPortableEntry($Entry, [string]$PayloadFile, [string]$ScriptsDi
           $payloadRoot = $topDirs[0].FullName
         } else {
           break
+        }
+      }
+      if ($kind -eq 'smart_auto') {
+        $topFiles = @(Get-ChildItem -LiteralPath $payloadRoot -File -Force)
+        $topDirs = @(Get-ChildItem -LiteralPath $payloadRoot -Directory -Force)
+        $allDlls = @(Get-ChildItem -LiteralPath $payloadRoot -Filter '*.dll' -File -Recurse -ErrorAction SilentlyContinue)
+        if ($allDlls.Count -eq 0 -and $topDirs.Count -eq 0) {
+          $msiList = @($topFiles | Where-Object { $_.Extension -ieq '.msi' })
+          if ($msiList.Count -eq 1) {
+            Invoke-LrDetectedInstaller $Entry $msiList[0].FullName 'msi' $appDir $LogPath
+            return
+          }
+          $exeList = @($topFiles | Where-Object { $_.Extension -ieq '.exe' })
+          if ($exeList.Count -eq 1) {
+            $detectedFw = Get-LrExeInstallerFramework $exeList[0].FullName
+            if ($detectedFw -ne 'none') {
+              Invoke-LrDetectedInstaller $Entry $exeList[0].FullName $detectedFw $appDir $LogPath
+              return
+            }
+          }
         }
       }
       Get-ChildItem -LiteralPath $payloadRoot -Force | ForEach-Object {
@@ -971,5 +1165,27 @@ mod tests {
         assert!(powershell_custom_deploy_functions()
             .bytes()
             .all(|byte| byte.is_ascii()));
+    }
+
+    #[test]
+    fn smart_auto_and_source_kind_serialize_and_validate() {
+        let spec = CustomPackageSpec {
+            is_local: false,
+            source_kind: CustomSourceKind::Lanzou,
+            extraction_code: "6688".to_owned(),
+            custom_silent_args: "/VERYSILENT /NORESTART".to_owned(),
+            deploy_kind: CustomDeployKind::SmartAuto,
+            ..CustomPackageSpec::default()
+        };
+        assert!(validate_custom_package_spec(&spec).is_ok());
+        let json = serde_json::to_string(&spec).unwrap();
+        let parsed: CustomPackageSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, spec);
+
+        let bad_code = CustomPackageSpec {
+            extraction_code: "bad\ncode".to_owned(),
+            ..CustomPackageSpec::default()
+        };
+        assert!(validate_custom_package_spec(&bad_code).is_err());
     }
 }

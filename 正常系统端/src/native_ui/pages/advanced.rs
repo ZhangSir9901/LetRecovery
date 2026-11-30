@@ -1,3 +1,4 @@
+//! 本文件核心作用：系统安装高级选项原生Win32页面（始终展示预装软件入口）。
 //! Native presentation for installation advanced options.
 //!
 //! This page only mirrors [`AdvancedOptionsData`] into Win32 controls. It deliberately does not
@@ -1456,7 +1457,7 @@ impl AdvancedPage {
                 layout_check(check, x, &mut bottoms[column], grid.column_width, dpi);
             }
         }
-        if self.context.preinstall_catalogue_available && self.context.unattended_enabled {
+        if self.context.unattended_enabled {
             self.layout_preinstalled_software_button(
                 h.preinstalled_software_button,
                 x,
@@ -1888,7 +1889,7 @@ impl AdvancedPage {
                 set_checked(control, false);
             }
         }
-        let preinstall_visible = unattended && self.context.preinstall_catalogue_available;
+        let preinstall_visible = unattended;
         let _ = ShowWindow(
             h.preinstalled_software_button,
             if preinstall_visible { SW_SHOW } else { SW_HIDE },

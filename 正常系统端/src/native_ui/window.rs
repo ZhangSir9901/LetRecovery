@@ -87,6 +87,7 @@ use super::pages::progress::{
 use super::pages::tools::{ToolIntent, ToolLabels, ToolsPage};
 use super::preinstall_dialog::{NativePreinstallDialog, PreinstallDialogIntent};
 use super::redraw;
+use super::software_manager_dialog::{NativeSoftwareManagerDialog, SoftwareManagerIntent};
 use super::theme::{self, Brushes};
 use super::tool_dialogs::{NativeToolDialog, ToolDialogIntent, ToolDialogKind};
 use super::tool_dialogs_mutating::{
@@ -3023,6 +3024,7 @@ struct NativeWindow {
     boot_repair_dialog: Option<NativeBootRepairDialog>,
     boot_repair_generation: u64,
     preinstall_dialog: Option<NativePreinstallDialog>,
+    software_manager_dialog: Option<NativeSoftwareManagerDialog>,
     /// Session-only distinction between an untouched empty default and an operator who explicitly
     /// applied an empty selection. A later dialog open must never re-check applications that the
     /// operator deliberately cleared.
@@ -3256,6 +3258,7 @@ impl NativeWindow {
             boot_repair_dialog: None,
             boot_repair_generation: 0,
             preinstall_dialog: None,
+            software_manager_dialog: None,
             preinstall_selection_user_set: false,
             appx_dialog: None,
             appx_generation: 0,
@@ -4321,6 +4324,7 @@ impl NativeWindow {
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
+                manage_software: &crate::tr!("管理我的软件..."),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
             },
@@ -4334,6 +4338,7 @@ impl NativeWindow {
         let default_download_path = crate::utils::path::get_exe_dir().join("downloads");
         set_text(download.save_path, &default_download_path.to_string_lossy());
         self.download_page = Some(download);
+        self.reload_custom_software_sources();
 
         let mut easy = EasyModePage::create(
             hwnd,
@@ -6779,9 +6784,56 @@ impl NativeWindow {
     }
 
     fn merged_preinstall_categories(&self) -> Vec<crate::download::config::SoftwareCategory> {
-        let mut merged = crate::core::local_software_catalog::scan_executable_custom_apps();
-        merged.extend(self.download_controller.preinstall_software_categories());
+        let (mut merged, include_official) =
+            crate::core::local_software_catalog::scan_all_custom_software_categories();
+        if include_official {
+            merged.extend(self.download_controller.preinstall_software_categories());
+        }
         merged
+    }
+
+    unsafe fn reload_custom_software_sources(&mut self) {
+        let (categories, include_official) =
+            crate::core::local_software_catalog::scan_all_custom_software_categories();
+        self.download_controller
+            .set_custom_software_categories(categories, include_official);
+        if let Some(page) = &mut self.download_page {
+            page.replace_software_categories(
+                &self.download_controller.software_category_names(),
+                self.download_controller.selected_software_category(),
+            );
+            page.replace_rows(&self.download_controller.rows());
+        }
+        if self.handles.is_some() {
+            self.update_advanced_install_context();
+        }
+    }
+
+    unsafe fn open_software_manager_dialog(&mut self, hwnd: HWND) {
+        if self
+            .software_manager_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.shell.activate_if_visible())
+        {
+            return;
+        }
+        let sources = crate::core::local_software_catalog::load_executable_user_sources();
+        let initial_location = self
+            .app_config
+            .install_prefs
+            .advanced_options
+            .software_install_location
+            .clone();
+        match NativeSoftwareManagerDialog::create(hwnd, &sources, &initial_location) {
+            Ok(mut dialog) => {
+                dialog.show_modeless();
+                self.software_manager_dialog = Some(dialog);
+                let _ = SetTimer(hwnd, TOOL_DIALOG_TIMER_ID, 100, None);
+            }
+            Err(error) => {
+                log::error!("创建软件源与自用软件管理窗口失败: {error}");
+            }
+        }
     }
 
     unsafe fn handle_wifi_migration_toggle(&mut self, hwnd: HWND) {
@@ -7471,6 +7523,7 @@ impl NativeWindow {
                 }
             }
             DownloadIntent::RefreshCatalogue => {
+                self.reload_custom_software_sources();
                 if self.catalogue_messages.is_some() {
                     return;
                 }
@@ -7500,6 +7553,9 @@ impl NativeWindow {
                     self.catalogue_messages = Some(receiver);
                     let _ = SetTimer(hwnd, CATALOGUE_TIMER_ID, 100, None);
                 }
+            }
+            DownloadIntent::ManageSoftware => {
+                self.open_software_manager_dialog(hwnd);
             }
             DownloadIntent::DownloadSelected | DownloadIntent::InstallSelected => {
                 let Some(page) = &self.download_page else {
@@ -7683,6 +7739,9 @@ impl NativeWindow {
                             integrity,
                             completion: crate::core::native_download_controller::DownloadCompletion::OpenSystemImage(intent.download_path.clone()),
                             download_threads: self.app_config.download_threads,
+                            extraction_code: None,
+                            custom_headers: Vec::new(),
+                            is_local_custom: false,
                         };
                         match NativeDownloadExecutor::start(plan) {
                             Ok(worker) => {
@@ -8857,6 +8916,9 @@ impl NativeWindow {
                     integrity,
                     completion: crate::core::native_download_controller::DownloadCompletion::None,
                     download_threads: self.app_config.download_threads,
+                    extraction_code: None,
+                    custom_headers: Vec::new(),
+                    is_local_custom: false,
                 };
                 let mut download_started = false;
                 match NativeDownloadExecutor::start(plan) {
@@ -10200,6 +10262,9 @@ impl NativeWindow {
                     integrity,
                     completion: crate::core::native_download_controller::DownloadCompletion::None,
                     download_threads: self.app_config.download_threads,
+                    extraction_code: None,
+                    custom_headers: Vec::new(),
+                    is_local_custom: false,
                 };
                 match NativeDownloadExecutor::start(plan) {
                     Ok(worker) => {
@@ -10319,6 +10384,45 @@ impl NativeWindow {
             }
         } else {
             let _ = KillTimer(hwnd, PE_MAINTENANCE_ANIMATION_TIMER_ID);
+        }
+        if let Some(dialog) = &mut self.software_manager_dialog {
+            dialog.poll_async();
+        }
+        match self
+            .software_manager_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.take_intent())
+        {
+            Some(SoftwareManagerIntent::Apply { sources, location }) => {
+                if let Err(error) =
+                    crate::core::local_software_catalog::save_executable_user_sources(&sources)
+                {
+                    log::error!("保存 user_sources.json 失败: {error:#}");
+                    if let Some(page) = &self.download_page {
+                        page.set_status(&crate::tr!("保存自用软件配置失败：{}", error));
+                    }
+                } else if let Some(page) = &self.download_page {
+                    page.set_status(&crate::tr!(
+                        "已保存 {} 款自用软件配置并更新安装目录偏好。",
+                        sources.items.len()
+                    ));
+                }
+                self.app_config
+                    .install_prefs
+                    .advanced_options
+                    .software_install_location = location.clone();
+                if let Err(error) = self.app_config.save() {
+                    log::warn!("保存预装软件安装路径配置失败: {error}");
+                }
+                self.software_manager_dialog = None;
+                self.reload_custom_software_sources();
+                let updated_cats = self.merged_preinstall_categories();
+                if let Some(pre) = &mut self.preinstall_dialog {
+                    pre.reload_categories_and_location(updated_cats, &location);
+                }
+            }
+            Some(SoftwareManagerIntent::Close) => self.software_manager_dialog = None,
+            None => {}
         }
         if let Some(dialog) = &mut self.preinstall_dialog {
             dialog.reconcile_category_selection();
@@ -11544,6 +11648,7 @@ impl NativeWindow {
             || self.driver_transfer_dialog.is_some()
             || self.boot_repair_dialog.is_some()
             || self.preinstall_dialog.is_some()
+            || self.software_manager_dialog.is_some()
             || self.appx_dialog.is_some()
             || self.nvidia_dialog.is_some()
             || self.partition_copy_dialog.is_some()
@@ -12400,6 +12505,9 @@ impl NativeWindow {
                     integrity,
                     completion: crate::core::native_download_controller::DownloadCompletion::None,
                     download_threads: self.app_config.download_threads,
+                    extraction_code: None,
+                    custom_headers: Vec::new(),
+                    is_local_custom: false,
                 };
                 match NativeDownloadExecutor::start(plan) {
                     Ok(worker) => {
@@ -12634,6 +12742,7 @@ impl NativeWindow {
                 .error
                 .unwrap_or_else(|| crate::tr!("远程资源目录加载失败"));
             self.download_controller.fail_refresh(error.clone());
+            self.reload_custom_software_sources();
             if let Some(page) = &self.download_page {
                 page.set_status(&catalogue_status_message(self.download_controller.state()));
             }
@@ -12687,6 +12796,7 @@ impl NativeWindow {
             page.replace_rows(&self.download_controller.rows());
             page.set_status(&catalogue_status_message(self.download_controller.state()));
         }
+        self.update_advanced_install_context();
 
         let easy_config = remote
             .easy_content
@@ -12848,6 +12958,50 @@ impl NativeWindow {
                     }
                     self.leave_progress(hwnd);
                 }
+                Some(crate::core::native_download_controller::DownloadCompletion::DeployCustomSoftware {
+                    path,
+                    package,
+                }) => {
+                    #[cfg(feature = "non-elevated-tests")]
+                    {
+                        let _ = (&path, &package);
+                        log::warn!("开发隔离构建拒绝在当前系统部署软件: {}", path.display());
+                    }
+                    #[cfg(not(feature = "non-elevated-tests"))]
+                    {
+                        let location = self
+                            .app_config
+                            .install_prefs
+                            .advanced_options
+                            .software_install_location
+                            .clone();
+                        match crate::core::live_software_deployer::deploy_software_on_current_system(
+                            &path,
+                            &package,
+                            &location,
+                        ) {
+                            Ok(_) => {
+                                if let Some(page) = &self.download_page {
+                                    page.set_status(&crate::tr!(
+                                        "✓ 已成功下载并自动部署安装「{}」",
+                                        package.name
+                                    ));
+                                }
+                            }
+                            Err(error) => {
+                                log::error!("自动部署软件「{}」失败: {error:#}", package.name);
+                                if let Some(page) = &self.download_page {
+                                    page.set_status(&crate::tr!(
+                                        "✗ 部署「{}」失败：{}",
+                                        package.name,
+                                        error
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    self.leave_progress(hwnd);
+                }
                 _ => self.leave_progress(hwnd),
             },
             ProgressIntent::Back
@@ -12957,6 +13111,9 @@ impl NativeWindow {
                                 } else {
                                     crate::tr!("下载已完成，可继续打开文件。")
                                 }
+                            }
+                            crate::core::native_download_controller::DownloadCompletion::DeployCustomSoftware { .. } => {
+                                crate::tr!("下载已完成，可继续自动识别并部署安装。")
                             }
                         };
                     completion = Some(
@@ -13819,6 +13976,7 @@ impl NativeWindow {
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
+                manage_software: &crate::tr!("管理我的软件..."),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
             });
@@ -15436,6 +15594,20 @@ unsafe extern "system" fn window_proc(
                     }
                     return LRESULT(0);
                 }
+                if command_id == super::preinstall_dialog::ID_PREINSTALL_MANAGE_SOFTWARE {
+                    if notification == BN_CLICKED as u16 {
+                        state.open_software_manager_dialog(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                if NativeSoftwareManagerDialog::owns_command(command_id) {
+                    if notification == BN_CLICKED as u16 {
+                        if let Some(dialog) = &mut state.software_manager_dialog {
+                            dialog.handle_command(hwnd, command_id);
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if NativePreinstallDialog::owns_command(command_id) {
                     if notification == BN_CLICKED as u16 {
                         if let Some(dialog) = &mut state.preinstall_dialog {
@@ -15535,10 +15707,6 @@ unsafe extern "system" fn window_proc(
                             return LRESULT(0);
                         }
                         let categories = state.merged_preinstall_categories();
-                        if categories.is_empty() {
-                            log::warn!("预装应用目录当前不可用，不显示选择窗口");
-                            return LRESULT(0);
-                        }
                         let selected = state
                             .app_config
                             .install_prefs
@@ -16083,6 +16251,24 @@ unsafe extern "system" fn window_proc(
                 {
                     if let Some(dialog) = &mut state.quick_partition_dialog {
                         dialog.handle_list_changed();
+                    }
+                } else if header.code == LVN_ITEMCHANGED
+                    && state
+                        .software_manager_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.owns_list(header.hwndFrom))
+                {
+                    let change = &*(lparam.0 as *const NMLISTVIEW);
+                    if change.iItem >= 0
+                        && list_view_item_became_selected(
+                            change.uChanged.0,
+                            change.uOldState,
+                            change.uNewState,
+                        )
+                    {
+                        if let Some(dialog) = &mut state.software_manager_dialog {
+                            dialog.handle_list_selection_changed();
+                        }
                     }
                 } else if header.code == LVN_ITEMCHANGED
                     && state

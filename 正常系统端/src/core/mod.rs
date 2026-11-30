@@ -28,6 +28,7 @@ pub mod image_verify;
 pub mod install_config;
 pub mod install_stats;
 pub mod iso;
+pub mod live_software_deployer;
 pub mod local_software_catalog;
 pub mod native_appx;
 pub(crate) mod native_appx_legacy;

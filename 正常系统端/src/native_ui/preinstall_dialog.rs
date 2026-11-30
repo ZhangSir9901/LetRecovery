@@ -42,6 +42,7 @@ pub const ID_PREINSTALL_LOC_C: u16 = 65_004;
 pub const ID_PREINSTALL_LOC_CUSTOM: u16 = 65_005;
 const ID_PREINSTALL_LOC_EDIT: u16 = 65_006;
 pub const ID_PREINSTALL_LOC_BROWSE: u16 = 65_007;
+pub const ID_PREINSTALL_MANAGE_SOFTWARE: u16 = 65_008;
 
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVIS_STATEIMAGEMASK: u32 = 0xF000;
@@ -70,6 +71,7 @@ pub struct NativePreinstallDialog {
     location_edit: HWND,
     location_browse: HWND,
     auto_select: HWND,
+    manage_software: HWND,
     /// 目标系统已安装、且在本次目录中的软件。只作为“自动勾选”按钮的建议，打开时不自动勾选。
     suggested_ids: BTreeSet<String>,
     auto_select_state: Cell<u8>,
@@ -118,6 +120,13 @@ impl NativePreinstallDialog {
             &crate::tr!("自动勾选"),
             super::tool_dialogs::content_command_button_style(),
             ID_PREINSTALL_AUTO_SELECT,
+        )?;
+        let manage_software = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("管理我的软件..."),
+            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
+            ID_PREINSTALL_MANAGE_SOFTWARE,
         )?;
         let location_d = child(
             parent,
@@ -205,6 +214,7 @@ impl NativePreinstallDialog {
             location_edit,
             location_browse,
             auto_select,
+            manage_software,
             suggested_ids: suggested
                 .iter()
                 .map(|package| package.id.to_ascii_lowercase())
@@ -356,6 +366,9 @@ impl NativePreinstallDialog {
 
         let button_width =
             super::layout::fitted_button_width(self.auto_select, dpi, scale(120, dpi)).min(width);
+        let manage_width =
+            super::layout::fitted_button_width(self.manage_software, dpi, scale(124, dpi))
+                .min((width - button_width - row_gap).max(0));
         let bottom_y = (height - button_height).max(0);
         let list_height =
             (bottom_y - metrics.control_gap - location_block_height - metrics.control_gap).max(0);
@@ -364,6 +377,14 @@ impl NativePreinstallDialog {
             0,
             bottom_y,
             button_width,
+            button_height,
+            true,
+        );
+        let _ = MoveWindow(
+            self.manage_software,
+            button_width + row_gap,
+            bottom_y,
+            manage_width,
             button_height,
             true,
         );
@@ -512,7 +533,26 @@ impl NativePreinstallDialog {
         }
     }
 
+    pub unsafe fn reload_categories_and_location(
+        &mut self,
+        categories: Vec<SoftwareCategory>,
+        location: &SoftwareInstallLocationConfig,
+    ) {
+        self.sync_active_selection();
+        self.categories = categories;
+        if self.active_category >= self.categories.len() {
+            self.active_category = 0;
+        }
+        let loc_text = wide(location.custom_directory.trim());
+        let _ = SetWindowTextW(self.location_edit, PCWSTR(loc_text.as_ptr()));
+        self.init_location_controls(location);
+        self.populate_categories();
+        self.render_active_category();
+        self.update_auto_select_button();
+    }
+
     unsafe fn populate_categories(&mut self) {
+        let _ = SendMessageW(self.category_list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
         for (row, category) in self.categories.iter().enumerate() {
             insert_text_item(
                 self.category_list,
@@ -627,6 +667,7 @@ impl NativePreinstallDialog {
             self.location_custom,
             self.location_browse,
             self.auto_select,
+            self.manage_software,
         ] {
             apply_control_theme(control, palette, NativeControlKind::General);
         }

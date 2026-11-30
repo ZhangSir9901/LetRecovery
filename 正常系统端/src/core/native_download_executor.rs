@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生下载页面后台下载执行器（支持蓝奏云实时直链解析、本地软件暂存、aria2多线程下载及哈希校验）。
 //! Native online-download worker boundary.
 //!
 //! The Win32 window supplies a validated [`DownloadPlan`] and consumes typed
@@ -172,7 +173,14 @@ impl NativeDownloadExecutor {
 }
 
 fn validate_plan(plan: &DownloadPlan) -> Result<(), String> {
-    validate_download_url(&plan.url, true).map_err(|error| error.to_string())?;
+    if plan.is_local_custom {
+        let parsed = reqwest::Url::parse(&plan.url).map_err(|e| e.to_string())?;
+        if parsed.scheme() != "lrlocal" || parsed.host_str().is_none() {
+            return Err("invalid local software locator".into());
+        }
+    } else {
+        validate_download_url(&plan.url, true).map_err(|error| error.to_string())?;
+    }
     validate_download_filename(&plan.filename).map_err(|error| error.to_string())?;
     if plan.save_directory.as_os_str().is_empty() {
         return Err("save directory is empty".into());
@@ -189,8 +197,12 @@ fn validate_plan(plan: &DownloadPlan) -> Result<(), String> {
         DownloadCompletion::RunDownloadedInstaller { path, .. } if path != &destination => {
             return Err("completion path does not match downloaded file".into());
         }
+        DownloadCompletion::DeployCustomSoftware { path, .. } if path != &destination => {
+            return Err("completion path does not match downloaded file".into());
+        }
         DownloadCompletion::OpenSystemImage(_)
-        | DownloadCompletion::RunDownloadedInstaller { .. } => {}
+        | DownloadCompletion::RunDownloadedInstaller { .. }
+        | DownloadCompletion::DeployCustomSoftware { .. } => {}
     }
     Ok(())
 }
@@ -224,16 +236,117 @@ async fn run_download(
     commands: Receiver<DownloadWorkerCommand>,
     messages: Sender<DownloadWorkerMessage>,
 ) {
-    let mut aria2 = match Aria2Manager::start_with_download_threads(plan.download_threads).await {
+    let mut effective_plan = plan;
+    if effective_plan.is_local_custom {
+        let local_result = tokio::task::spawn_blocking({
+            let plan_clone = effective_plan.clone();
+            move || -> Result<(), String> {
+                let root = crate::core::local_software_catalog::executable_custom_apps_root()
+                    .ok_or_else(|| "custom_apps 目录不可用".to_owned())?;
+                if let DownloadCompletion::DeployCustomSoftware { package, .. } = &plan_clone.completion {
+                    crate::core::local_software_catalog::stage_local_package(
+                        &root,
+                        package,
+                        &plan_clone.save_directory,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+                } else {
+                    let categories = crate::core::local_software_catalog::scan_executable_custom_apps();
+                    let found = categories
+                        .into_iter()
+                        .flat_map(|c| c.items.into_iter())
+                        .find(|item| item.download_url == plan_clone.url)
+                        .and_then(|item| crate::core::native_download_controller::NativeDownloadController::selected_package(&item))
+                        .ok_or_else(|| "未找到对应的本地软件包".to_owned())?;
+                    crate::core::local_software_catalog::stage_local_package(
+                        &root,
+                        &found,
+                        &plan_clone.save_directory,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:#}"))
+                }
+            }
+        })
+        .await;
+        match local_result {
+            Ok(Ok(())) => {
+                finish_download(&effective_plan, &messages);
+            }
+            Ok(Err(error)) => send_failure(&messages, DownloadFailureStage::Transfer, error),
+            Err(error) => send_failure(&messages, DownloadFailureStage::Transfer, error),
+        }
+        return;
+    }
+
+    if lr_core::lanzou_parser::is_lanzou_url(&effective_plan.url) {
+        let share_url = effective_plan.url.clone();
+        let code = effective_plan.extraction_code.clone().unwrap_or_default();
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::download::lanzou::resolve_lanzou_share(&share_url, &code)
+        })
+        .await;
+        match resolved {
+            Ok(Ok(info)) => {
+                effective_plan.url = info.final_url;
+                effective_plan.filename = info.filename.clone();
+                if !info.headers.is_empty() {
+                    effective_plan.custom_headers = info.headers;
+                }
+                let updated_dest = effective_plan.save_directory.join(&effective_plan.filename);
+                match &mut effective_plan.completion {
+                    DownloadCompletion::None => {}
+                    DownloadCompletion::OpenSystemImage(path) => *path = updated_dest,
+                    DownloadCompletion::RunDownloadedInstaller { path, .. } => *path = updated_dest,
+                    DownloadCompletion::DeployCustomSoftware { path, package } => {
+                        *path = updated_dest;
+                        package.filename = effective_plan.filename.clone();
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                send_failure(
+                    &messages,
+                    DownloadFailureStage::Initialization,
+                    format!("{error:#}"),
+                );
+                return;
+            }
+            Err(error) => {
+                send_failure(&messages, DownloadFailureStage::Initialization, error);
+                return;
+            }
+        }
+    }
+
+    let mut aria2 = match Aria2Manager::start_with_download_threads(effective_plan.download_threads)
+        .await
+    {
         Ok(manager) => manager,
-        Err(error) => {
-            send_failure(&messages, DownloadFailureStage::Initialization, error);
+        Err(aria2_err) => {
+            log::warn!("[DOWNLOAD] aria2 启动失败，回退直连 HTTP 流式下载: {aria2_err:#}");
+            let fallback_plan = effective_plan.clone();
+            let fallback_res =
+                tokio::task::spawn_blocking(move || fallback_http_download(&fallback_plan)).await;
+            match fallback_res {
+                Ok(Ok(())) => finish_download(&effective_plan, &messages),
+                Ok(Err(err)) => send_failure(&messages, DownloadFailureStage::Transfer, err),
+                Err(err) => send_failure(&messages, DownloadFailureStage::Transfer, err),
+            }
             return;
         }
     };
-    let save_directory = plan.save_directory.to_string_lossy();
+    let save_directory = effective_plan.save_directory.to_string_lossy();
+    let custom_headers =
+        (!effective_plan.custom_headers.is_empty()).then(|| effective_plan.custom_headers.clone());
     let gid = match aria2
-        .add_download(&plan.url, &save_directory, Some(&plan.filename))
+        .add_download_with_headers(
+            &effective_plan.url,
+            &save_directory,
+            Some(&effective_plan.filename),
+            custom_headers,
+        )
         .await
     {
         Ok(gid) => gid,
@@ -288,7 +401,7 @@ async fn run_download(
                 }
                 if completed {
                     let _ = aria2.shutdown().await;
-                    finish_download(&plan, &messages);
+                    finish_download(&effective_plan, &messages);
                     return;
                 }
             }
@@ -302,6 +415,41 @@ async fn run_download(
         }
     }
     let _ = aria2.shutdown().await;
+}
+
+#[cfg(not(feature = "non-elevated-tests"))]
+fn fallback_http_download(plan: &DownloadPlan) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60 * 60))
+        .build()
+        .map_err(|e| format!("创建回退 HTTP 客户端失败: {e}"))?;
+    let mut req = client.get(&plan.url);
+    for hdr in &plan.custom_headers {
+        if let Some((k, v)) = hdr.split_once(':') {
+            req = req.header(k.trim(), v.trim());
+        }
+    }
+    let mut resp = req
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|e| format!("回退下载请求失败: {e}"))?;
+    let dest = plan.save_directory.join(&plan.filename);
+    let mut out = std::fs::File::create(&dest).map_err(|e| format!("创建目标文件失败: {e}"))?;
+    let mut buf = vec![0_u8; 256 * 1024];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("读取响应流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+    }
+    out.flush().map_err(|e| format!("刷新文件缓冲失败: {e}"))?;
+    Ok(())
 }
 
 #[cfg(not(feature = "non-elevated-tests"))]
@@ -381,6 +529,9 @@ mod tests {
             integrity: IntegrityRequirement::NotProvided,
             completion: DownloadCompletion::None,
             download_threads: 16,
+            extraction_code: None,
+            custom_headers: Vec::new(),
+            is_local_custom: false,
         }
     }
 

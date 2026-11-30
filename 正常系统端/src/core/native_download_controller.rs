@@ -55,6 +55,10 @@ pub enum DownloadCompletion {
         silent_command: Option<String>,
         requires_admin: bool,
     },
+    DeployCustomSoftware {
+        path: PathBuf,
+        package: Box<SelectedSoftwarePackage>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +70,9 @@ pub struct DownloadPlan {
     pub completion: DownloadCompletion,
     /// Per-file parallel connections passed explicitly to aria2.
     pub download_threads: u8,
+    pub extraction_code: Option<String>,
+    pub custom_headers: Vec<String>,
+    pub is_local_custom: bool,
 }
 
 pub fn plan_remote_system_image(
@@ -90,6 +97,9 @@ pub fn plan_remote_system_image(
         integrity,
         completion: DownloadCompletion::OpenSystemImage(downloaded_path),
         download_threads: crate::core::app_config::normalize_download_threads(download_threads),
+        extraction_code: None,
+        custom_headers: Vec::new(),
+        is_local_custom: false,
     })
 }
 
@@ -145,7 +155,7 @@ impl fmt::Display for DownloadPlanError {
 
 impl std::error::Error for DownloadPlanError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct NativeDownloadController {
     state: CatalogueState,
     /// Only the catalogue fetched through LetRecovery's fixed HTTPS endpoint
@@ -158,8 +168,30 @@ pub struct NativeDownloadController {
     selected_software: Option<usize>,
     selected_software_category: usize,
     systems: Vec<OnlineSystem>,
+    remote_software_categories: Vec<SoftwareCategory>,
+    custom_software_categories: Vec<SoftwareCategory>,
+    include_official_software: bool,
     software_categories: Vec<SoftwareCategory>,
     vmware_tools: Option<OnlineSoftware>,
+}
+
+impl Default for NativeDownloadController {
+    fn default() -> Self {
+        Self {
+            state: CatalogueState::default(),
+            trusted_remote_legacy_http: false,
+            category: ResourceCategory::default(),
+            selected_system: None,
+            selected_software: None,
+            selected_software_category: 0,
+            systems: Vec::new(),
+            remote_software_categories: Vec::new(),
+            custom_software_categories: Vec::new(),
+            include_official_software: true,
+            software_categories: Vec::new(),
+            vmware_tools: None,
+        }
+    }
 }
 
 impl NativeDownloadController {
@@ -177,6 +209,26 @@ impl NativeDownloadController {
 
     pub fn fail_refresh(&mut self, message: impl Into<String>) {
         self.state = CatalogueState::Failed(message.into());
+    }
+
+    /// Replaces user-configured and locally scanned software categories without touching remote systems/PE lists.
+    pub fn set_custom_software_categories(
+        &mut self,
+        categories: Vec<SoftwareCategory>,
+        include_official: bool,
+    ) {
+        self.custom_software_categories = categories;
+        self.include_official_software = include_official;
+        self.rebuild_combined_software_categories();
+        self.clamp_selections();
+    }
+
+    fn rebuild_combined_software_categories(&mut self) {
+        let mut combined = self.custom_software_categories.clone();
+        if self.include_official_software {
+            combined.extend(self.remote_software_categories.iter().cloned());
+        }
+        self.software_categories = combined;
     }
 
     /// Replaces the visible catalogue after the existing remote loader has
@@ -197,7 +249,7 @@ impl NativeDownloadController {
 
     fn replace_catalogue_inner(&mut self, config: &ConfigManager, trusted_remote: bool) {
         self.systems.clone_from(&config.systems);
-        self.software_categories =
+        self.remote_software_categories =
             if config.software_categories.is_empty() && !config.software_list.is_empty() {
                 vec![SoftwareCategory {
                     id: "legacy".into(),
@@ -210,17 +262,20 @@ impl NativeDownloadController {
             };
         self.trusted_remote_legacy_http = trusted_remote;
         self.vmware_tools = config.vmware_tools_entry().cloned();
+        self.rebuild_combined_software_categories();
         self.clamp_selections();
         self.state = CatalogueState::Ready;
     }
 
-    /// Returns the ordinary preinstallation catalogue. VMware Tools is intentionally excluded:
-    /// it has its own environment-gated checkbox on the advanced-options page.
+    /// Returns the ordinary remote preinstallation catalogue. VMware Tools is intentionally
+    /// excluded because it has its own environment-gated checkbox on the advanced-options page.
+    /// Respects the user's `include_official_software` toggle and omits custom user categories so
+    /// callers merging `scan_all_custom_software_categories()` never duplicate entries.
     pub fn preinstall_software_categories(&self) -> Vec<SoftwareCategory> {
-        if !matches!(self.state, CatalogueState::Ready) {
+        if !matches!(self.state, CatalogueState::Ready) || !self.include_official_software {
             return Vec::new();
         }
-        self.software_categories
+        self.remote_software_categories
             .iter()
             .filter_map(|category| {
                 let items = category
@@ -323,7 +378,11 @@ impl NativeDownloadController {
                 .map(|software| ResourceRow {
                     name: crate::utils::i18n::translate_catalogue(&software.name),
                     resource_type: software.version.clone().unwrap_or_default(),
-                    size: String::new(),
+                    size: if software.custom_spec.is_some() {
+                        software.file_size.clone()
+                    } else {
+                        String::new()
+                    },
                 })
                 .collect(),
         }
@@ -337,7 +396,9 @@ impl NativeDownloadController {
         allow_insecure_http: bool,
         download_threads: u8,
     ) -> Result<DownloadPlan, DownloadPlanError> {
-        if self.state != CatalogueState::Ready {
+        let can_plan_custom_offline = self.category == ResourceCategory::Software
+            && !self.custom_software_categories.is_empty();
+        if self.state != CatalogueState::Ready && !can_plan_custom_offline {
             return Err(DownloadPlanError::CatalogueUnavailable);
         }
         let save_directory = save_directory.as_ref();
@@ -349,8 +410,13 @@ impl NativeDownloadController {
             .ok_or(DownloadPlanError::NoSelection)?;
 
         let allow_catalogue_http = allow_insecure_http || self.trusted_remote_legacy_http;
+        let mut extraction_code = None;
+        let mut is_local_custom = false;
         let (url, filename, completion_kind, sha256, md5) = match self.category {
             ResourceCategory::SystemImage => {
+                if self.state != CatalogueState::Ready {
+                    return Err(DownloadPlanError::CatalogueUnavailable);
+                }
                 let system = self
                     .systems
                     .get(index)
@@ -379,18 +445,49 @@ impl NativeDownloadController {
                     .get(index)
                     .ok_or(DownloadPlanError::SelectionOutOfRange)?;
                 let source = select_software_source(software, architecture);
-                let url = source.url;
-                let validated = validate_download_url(url, allow_catalogue_http)
-                    .map_err(DownloadPlanError::InvalidUrl)?;
-                validate_download_filename(&software.filename)
-                    .map_err(DownloadPlanError::InvalidFilename)?;
-                (
-                    validated.into_string(),
-                    software.filename.clone(),
-                    CompletionKind::Executable,
-                    source.sha256.map(str::to_owned),
-                    source.md5.map(str::to_owned),
-                )
+                let url_str = source.url;
+                let custom_spec = software.custom_spec.as_ref();
+                if let Some(spec) = custom_spec {
+                    if !spec.extraction_code.trim().is_empty() {
+                        extraction_code = Some(spec.extraction_code.trim().to_owned());
+                    }
+                    if spec.is_local {
+                        is_local_custom = true;
+                        validate_download_filename(&software.filename)
+                            .map_err(DownloadPlanError::InvalidFilename)?;
+                        (
+                            url_str.to_owned(),
+                            software.filename.clone(),
+                            CompletionKind::CustomSoftware,
+                            None,
+                            None,
+                        )
+                    } else {
+                        let validated = validate_download_url(url_str, true)
+                            .map_err(DownloadPlanError::InvalidUrl)?;
+                        validate_download_filename(&software.filename)
+                            .map_err(DownloadPlanError::InvalidFilename)?;
+                        (
+                            validated.into_string(),
+                            software.filename.clone(),
+                            CompletionKind::CustomSoftware,
+                            source.sha256.map(str::to_owned),
+                            source.md5.map(str::to_owned),
+                        )
+                    }
+                } else {
+                    let validated = validate_download_url(url_str, allow_catalogue_http)
+                        .map_err(DownloadPlanError::InvalidUrl)?;
+                    validate_download_filename(&software.filename)
+                        .map_err(DownloadPlanError::InvalidFilename)?;
+                    (
+                        validated.into_string(),
+                        software.filename.clone(),
+                        CompletionKind::Executable,
+                        source.sha256.map(str::to_owned),
+                        source.md5.map(str::to_owned),
+                    )
+                }
             }
         };
 
@@ -423,6 +520,21 @@ impl NativeDownloadController {
                     requires_admin: software.requires_admin,
                 }
             }
+            (DownloadAction::InstallAfterDownload, CompletionKind::CustomSoftware) => {
+                let software = self
+                    .active_software()
+                    .get(index)
+                    .ok_or(DownloadPlanError::SelectionOutOfRange)?;
+                let package = Self::selected_package(software).ok_or_else(|| {
+                    DownloadPlanError::InvalidSilentCommand(
+                        "custom software missing package spec".into(),
+                    )
+                })?;
+                DownloadCompletion::DeployCustomSoftware {
+                    path: downloaded_path,
+                    package: Box::new(package),
+                }
+            }
         };
 
         Ok(DownloadPlan {
@@ -432,6 +544,9 @@ impl NativeDownloadController {
             integrity,
             completion,
             download_threads: crate::core::app_config::normalize_download_threads(download_threads),
+            extraction_code,
+            custom_headers: Vec::new(),
+            is_local_custom,
         })
     }
 
@@ -466,6 +581,7 @@ impl NativeDownloadController {
 enum CompletionKind {
     SystemImage,
     Executable,
+    CustomSoftware,
 }
 
 struct SoftwareSource<'a> {
