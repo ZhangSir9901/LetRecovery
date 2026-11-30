@@ -1,12 +1,14 @@
-//! 本文件核心作用：蓝奏云单文件与文件夹分享链接实时直链解析器（仅执行标准HTTP/AJAX流程，不绕过任何反爬人机校验）。
+//! 本文件核心作用：蓝奏云分享链接解析、多域名容灾自愈及通用软件链接后台探活引擎（仅执行标准HTTP流程，不绕过任何反爬人机校验）。
 
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use reqwest::header::{
-    ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, REFERER,
+    ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, RANGE, REFERER,
     SET_COOKIE, USER_AGENT,
 };
 use reqwest::redirect::Policy;
@@ -14,11 +16,30 @@ use reqwest::Url;
 
 use lr_core::download_integrity::validate_download_filename;
 use lr_core::lanzou_parser::{
-    detect_antibot_challenge, extract_ajaxm_request, extract_file_page_metadata,
-    extract_folder_ajax_request, extract_iframe_path, is_lanzou_folder_url, is_lanzou_url,
-    parse_ajaxm_response, parse_folder_response, rewrite_lanzou_host, sanitize_resolved_filename,
-    url_origin, LanzouFolderItem, LanzouParseError,
+    candidate_lanzou_urls, classify_lanzou_share_html, detect_antibot_challenge,
+    extract_ajaxm_request, extract_file_page_metadata, extract_folder_ajax_request,
+    extract_iframe_path, is_lanzou_folder_url, is_lanzou_url, is_lanzou_url_with_custom,
+    parse_ajaxm_response, parse_folder_response, sanitize_resolved_filename, url_origin,
+    LanzouFolderItem, LanzouParseError, SharePageVerdict,
 };
+
+static PREFERRED_LANZOU_HOST: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareLinkHealth {
+    #[default]
+    Checking,
+    Valid,
+    Warning,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SoftwareLinkProbeOutcome {
+    pub health: SoftwareLinkHealth,
+    pub effective_url: String,
+    pub detail: String,
+}
 
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -125,28 +146,237 @@ fn get_following_same_session(
     bail!("蓝奏云页面重定向次数过多")
 }
 
+fn read_preferred_lanzou_host() -> Option<String> {
+    PREFERRED_LANZOU_HOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn remember_preferred_lanzou_host(url: &str) {
+    if let Ok(parsed) = Url::parse(url) {
+        if let Some(host) = parsed.host_str() {
+            let mut slot = PREFERRED_LANZOU_HOST
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some(host.to_ascii_lowercase());
+        }
+    }
+}
+
 fn fetch_with_host_fallback(
     client: &Client,
     share_url: &str,
     jar: &mut BTreeMap<String, String>,
 ) -> Result<(String, String)> {
-    match get_following_same_session(client, share_url, None, jar) {
-        Ok((effective_url, _, html)) => Ok((effective_url, html)),
-        Err(primary_err) => {
-            if let Some(fallback_url) = rewrite_lanzou_host(share_url, "www.lanzoui.com") {
-                if !fallback_url.eq_ignore_ascii_case(share_url) {
-                    log::info!(
-                        "[LANZOU] 原域名不可达，回退使用 www.lanzoui.com 重试: {primary_err:#}"
-                    );
-                    if let Ok((effective_url, _, html)) =
-                        get_following_same_session(client, &fallback_url, None, jar)
-                    {
-                        return Ok((effective_url, html));
+    let preferred = read_preferred_lanzou_host();
+    let candidates = candidate_lanzou_urls(share_url, &[], preferred.as_deref());
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (attempt, candidate) in candidates.into_iter().take(6).enumerate() {
+        jar.clear();
+        match get_following_same_session(client, &candidate, None, jar) {
+            Ok((effective_url, _, html)) => match classify_lanzou_share_html(&html) {
+                SharePageVerdict::DeadShare(reason) => {
+                    bail!("蓝奏云分享已失效或被取消（{reason}）");
+                }
+                SharePageVerdict::ValidShare => {
+                    remember_preferred_lanzou_host(&effective_url);
+                    if attempt > 0 {
+                        log::info!("[LANZOU] 原域名不可达，已自动切换可用域名 {effective_url}");
                     }
+                    return Ok((effective_url, html));
+                }
+                SharePageVerdict::AntiBotChallenge => {
+                    return Ok((effective_url, html));
+                }
+            },
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("所有蓝奏云镜像域名均无法连接")))
+}
+
+/// 探测任意软件分享链接有效性：
+/// - 蓝奏云链接会自动尝试原域名、上次成功域名、管理员新增备用域名及内置 13 组活跃镜像域名；
+/// - 非蓝奏云直链/官网页会采用有界 Range 请求检测可达性与常见网盘失效提示。
+pub fn probe_software_link(
+    raw_url: &str,
+    _extraction_code: &str,
+    custom_lanzou_domains: &[String],
+) -> SoftwareLinkProbeOutcome {
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return SoftwareLinkProbeOutcome {
+            health: SoftwareLinkHealth::Invalid,
+            effective_url: trimmed.to_owned(),
+            detail: "链接格式无效".to_owned(),
+        };
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return SoftwareLinkProbeOutcome {
+            health: SoftwareLinkHealth::Invalid,
+            effective_url: trimmed.to_owned(),
+            detail: "仅支持 http/https 链接".to_owned(),
+        };
+    }
+
+    if is_lanzou_url_with_custom(trimmed, custom_lanzou_domains) {
+        let Ok(client) = Client::builder()
+            .redirect(Policy::limited(5))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(8))
+            .user_agent(BROWSER_USER_AGENT)
+            .build()
+        else {
+            return SoftwareLinkProbeOutcome {
+                health: SoftwareLinkHealth::Invalid,
+                effective_url: trimmed.to_owned(),
+                detail: "探活客户端初始化失败".to_owned(),
+            };
+        };
+
+        let orig_host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let preferred = read_preferred_lanzou_host();
+        let candidates =
+            candidate_lanzou_urls(trimmed, custom_lanzou_domains, preferred.as_deref());
+
+        for candidate in candidates.into_iter().take(8) {
+            let Ok(resp) = client
+                .get(&candidate)
+                .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+                .send()
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let final_url = resp.url().to_string();
+            let mut body_bytes = Vec::with_capacity(16 * 1024);
+            if resp.take(64 * 1024).read_to_end(&mut body_bytes).is_err() {
+                continue;
+            }
+            let html = String::from_utf8_lossy(&body_bytes);
+            match classify_lanzou_share_html(&html) {
+                SharePageVerdict::DeadShare(reason) => {
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Invalid,
+                        effective_url: final_url,
+                        detail: format!("分享已失效（{reason}）"),
+                    };
+                }
+                SharePageVerdict::AntiBotChallenge => {
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Warning,
+                        effective_url: final_url,
+                        detail: "源站风控校验，点击可在浏览器打开".to_owned(),
+                    };
+                }
+                SharePageVerdict::ValidShare => {
+                    remember_preferred_lanzou_host(&final_url);
+                    let final_host = Url::parse(&final_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                        .unwrap_or_default();
+                    let detail = if !final_host.is_empty() && final_host != orig_host {
+                        format!("有效（已切换 {final_host}）")
+                    } else {
+                        "链接有效".to_owned()
+                    };
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Valid,
+                        effective_url: final_url,
+                        detail,
+                    };
                 }
             }
-            Err(primary_err)
         }
+
+        return SoftwareLinkProbeOutcome {
+            health: SoftwareLinkHealth::Invalid,
+            effective_url: trimmed.to_owned(),
+            detail: "所有蓝奏镜像域名均不可达".to_owned(),
+        };
+    }
+
+    let Ok(client) = Client::builder()
+        .redirect(Policy::limited(5))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .user_agent(BROWSER_USER_AGENT)
+        .build()
+    else {
+        return SoftwareLinkProbeOutcome {
+            health: SoftwareLinkHealth::Invalid,
+            effective_url: trimmed.to_owned(),
+            detail: "探活客户端初始化失败".to_owned(),
+        };
+    };
+
+    match client
+        .get(trimmed)
+        .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
+        .header(RANGE, "bytes=0-16383")
+        .send()
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let final_url = resp.url().to_string();
+            if status.is_success() {
+                let is_html = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+                if is_html {
+                    let mut buf = Vec::with_capacity(16 * 1024);
+                    if resp.take(16 * 1024).read_to_end(&mut buf).is_ok() {
+                        let snippet = String::from_utf8_lossy(&buf);
+                        for dead in [
+                            "分享的文件已经被取消",
+                            "该分享已失效",
+                            "此链接分享内容可能因为涉及侵权",
+                            "啊哦，你来晚了",
+                            "页面不存在",
+                        ] {
+                            if snippet.contains(dead) {
+                                return SoftwareLinkProbeOutcome {
+                                    health: SoftwareLinkHealth::Invalid,
+                                    effective_url: final_url,
+                                    detail: format!("分享已失效（{dead}）"),
+                                };
+                            }
+                        }
+                    }
+                }
+                SoftwareLinkProbeOutcome {
+                    health: SoftwareLinkHealth::Valid,
+                    effective_url: final_url,
+                    detail: "链接有效".to_owned(),
+                }
+            } else if matches!(status.as_u16(), 401 | 403 | 405 | 429 | 503) {
+                SoftwareLinkProbeOutcome {
+                    health: SoftwareLinkHealth::Warning,
+                    effective_url: final_url,
+                    detail: "源站限制探针，点击可浏览器打开".to_owned(),
+                }
+            } else {
+                SoftwareLinkProbeOutcome {
+                    health: SoftwareLinkHealth::Invalid,
+                    effective_url: final_url,
+                    detail: format!("链接返回 HTTP {}", status.as_u16()),
+                }
+            }
+        }
+        Err(_) => SoftwareLinkProbeOutcome {
+            health: SoftwareLinkHealth::Invalid,
+            effective_url: trimmed.to_owned(),
+            detail: "连接超时或无法访问".to_owned(),
+        },
     }
 }
 
@@ -457,5 +687,14 @@ mod tests {
                 .as_deref(),
             Some("OfficeTool.7z")
         );
+    }
+
+    #[test]
+    fn probe_software_link_rejects_non_http_and_malformed_urls() {
+        let bad = probe_software_link("not-a-valid-url", "", &[]);
+        assert_eq!(bad.health, SoftwareLinkHealth::Invalid);
+
+        let file_scheme = probe_software_link("file:///C:/Windows/System32/calc.exe", "", &[]);
+        assert_eq!(file_scheme.health, SoftwareLinkHealth::Invalid);
     }
 }

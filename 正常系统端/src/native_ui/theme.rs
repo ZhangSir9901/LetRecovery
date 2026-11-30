@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生 Win32 控件亮暗主题适配、圆角抗锯齿渲染与列表行小呼吸灯自绘引擎。
 use crate::native_ui::GetDpiForWindow;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -5740,6 +5741,115 @@ unsafe fn paint_list_box_nonclient_frame(hwnd: HWND, palette: Palette) {
     let _ = ReleaseDC(hwnd, dc);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BreathingDotState {
+    Checking,
+    Valid,
+    Warning,
+    Invalid,
+}
+
+thread_local! {
+    static LIST_BREATHING_DOTS: std::cell::RefCell<
+        std::collections::HashMap<usize, (Vec<BreathingDotState>, f32)>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn set_list_view_breathing_dots(list: HWND, states: Vec<BreathingDotState>, phase: f32) {
+    if list.0.is_null() {
+        return;
+    }
+    LIST_BREATHING_DOTS.with(|map| {
+        map.borrow_mut().insert(list.0 as usize, (states, phase));
+    });
+}
+
+pub fn update_list_view_breathing_phase(list: HWND, phase: f32) {
+    if list.0.is_null() {
+        return;
+    }
+    LIST_BREATHING_DOTS.with(|map| {
+        if let Some(entry) = map.borrow_mut().get_mut(&(list.0 as usize)) {
+            entry.1 = phase;
+        }
+    });
+}
+
+pub fn clear_list_view_breathing_dots(list: HWND) {
+    if list.0.is_null() {
+        return;
+    }
+    LIST_BREATHING_DOTS.with(|map| {
+        map.borrow_mut().remove(&(list.0 as usize));
+    });
+}
+
+fn list_has_breathing_dots(list: HWND) -> bool {
+    if list.0.is_null() {
+        return false;
+    }
+    LIST_BREATHING_DOTS.with(|map| {
+        map.borrow()
+            .get(&(list.0 as usize))
+            .is_some_and(|(states, _)| !states.is_empty())
+    })
+}
+
+fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
+    ((a as f32) + ((b as f32) - (a as f32)) * t.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn colorref_channels(c: COLORREF) -> (u8, u8, u8) {
+    (
+        (c.0 & 0xff) as u8,
+        ((c.0 >> 8) & 0xff) as u8,
+        ((c.0 >> 16) & 0xff) as u8,
+    )
+}
+
+fn breathing_dot_colors(
+    state: BreathingDotState,
+    phase: f32,
+    row_bg: COLORREF,
+) -> (COLORREF, COLORREF) {
+    let wave = 0.5 + 0.5 * phase.sin();
+    let (dim, bright) = match state {
+        BreathingDotState::Checking => ((56, 139, 253), (121, 192, 255)),
+        BreathingDotState::Valid => ((22, 163, 74), (74, 222, 128)),
+        BreathingDotState::Warning => ((217, 119, 6), (251, 191, 36)),
+        BreathingDotState::Invalid => ((220, 38, 38), (248, 113, 113)),
+    };
+    let core_r = lerp_channel(dim.0, bright.0, wave);
+    let core_g = lerp_channel(dim.1, bright.1, wave);
+    let core_b = lerp_channel(dim.2, bright.2, wave);
+
+    let (bg_r, bg_g, bg_b) = colorref_channels(row_bg);
+    let halo_alpha = 0.18 + 0.28 * wave;
+    let halo_r = lerp_channel(bg_r, core_r, halo_alpha);
+    let halo_g = lerp_channel(bg_g, core_g, halo_alpha);
+    let halo_b = lerp_channel(bg_b, core_b, halo_alpha);
+
+    (rgb(core_r, core_g, core_b), rgb(halo_r, halo_g, halo_b))
+}
+
+fn list_row_breathing_dot(
+    list: HWND,
+    row_index: usize,
+    row_bg: COLORREF,
+) -> Option<(COLORREF, COLORREF)> {
+    if list.0.is_null() {
+        return None;
+    }
+    LIST_BREATHING_DOTS.with(|map| {
+        let borrow = map.borrow();
+        let (states, phase) = borrow.get(&(list.0 as usize))?;
+        let state = *states.get(row_index)?;
+        Some(breathing_dot_colors(state, *phase, row_bg))
+    })
+}
+
 unsafe extern "system" fn list_view_parent_subclass(
     hwnd: HWND,
     message: u32,
@@ -5780,10 +5890,12 @@ unsafe extern "system" fn list_view_parent_subclass(
                     )
                     .0;
                     let selected = item_state & LVIS_SELECTED != 0;
-                    if selected && paint_list_view_row(list, draw, palette, true) {
+                    let has_dots = list_has_breathing_dots(list);
+                    if (selected || has_dots) && paint_list_view_row(list, draw, palette, selected)
+                    {
                         // Windows 11's v6 ItemsView theme paints COLOR_HIGHLIGHT over clrTextBk
-                        // after NM_CUSTOMDRAW.  Skip only that one selected row after reproducing
-                        // its report-mode text layout; every unselected row remains native.
+                        // after NM_CUSTOMDRAW.  Skip only that one selected/dotted row after reproducing
+                        // its report-mode text layout; every ordinary unselected row remains native.
                         return LRESULT((CDRF_SKIPDEFAULT | CDRF_SKIPPOSTPAINT) as isize);
                     }
                     return LRESULT(CDRF_DODEFAULT as isize);
@@ -5793,6 +5905,9 @@ unsafe extern "system" fn list_view_parent_subclass(
             DefSubclassProc(hwnd, message, wparam, lparam)
         }
         WM_NCDESTROY => {
+            let dark_flag = 1usize << (usize::BITS - 1);
+            let list = HWND((reference_data & !dark_flag) as *mut _);
+            clear_list_view_breathing_dots(list);
             let _ = RemoveWindowSubclass(hwnd, Some(list_view_parent_subclass), subclass_id);
             DefSubclassProc(hwnd, message, wparam, lparam)
         }
@@ -5951,6 +6066,46 @@ unsafe fn paint_list_view_row(
                 text_rect.left = text_rect.left.max(label + scale(2, dpi));
             } else {
                 text_rect.left += scale(24, dpi);
+            }
+        } else if subitem == 0 {
+            if let Some((core_color, halo_color)) =
+                list_row_breathing_dot(list, item_index, selection_fill)
+            {
+                let halo_d = scale(12, dpi).max(8);
+                let core_d = scale(7, dpi).max(5);
+                let dot_x = text_rect.left;
+                let row_h = (text_rect.bottom - text_rect.top).max(halo_d);
+                let halo_y = text_rect.top + (row_h - halo_d) / 2;
+                let halo_rect = RECT {
+                    left: dot_x,
+                    top: halo_y,
+                    right: dot_x + halo_d,
+                    bottom: halo_y + halo_d,
+                };
+                let inset_core = ((halo_d - core_d) / 2).max(1);
+                let core_rect = RECT {
+                    left: dot_x + inset_core,
+                    top: halo_y + inset_core,
+                    right: dot_x + halo_d - inset_core,
+                    bottom: halo_y + halo_d - inset_core,
+                };
+                fill_round_rect_antialiased(
+                    draw.nmcd.hdc,
+                    halo_rect,
+                    halo_d / 2,
+                    halo_color,
+                    halo_color,
+                    selection_fill,
+                );
+                fill_round_rect_antialiased(
+                    draw.nmcd.hdc,
+                    core_rect,
+                    core_d / 2,
+                    core_color,
+                    core_color,
+                    halo_color,
+                );
+                text_rect.left += halo_d + scale(7, dpi);
             }
         }
         text_rect.right -= inset.min((text_rect.right - text_rect.left).max(0));

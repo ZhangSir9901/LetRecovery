@@ -5,6 +5,7 @@
 //! never creates directories, starts aria2, opens files, or performs network
 //! requests.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,7 @@ use lr_core::software_install::SelectedSoftwarePackage;
 
 use crate::core::local_software_catalog::CustomSystemImageEntry;
 use crate::download::config::{ConfigManager, OnlineSoftware, OnlineSystem, SoftwareCategory};
+use crate::download::lanzou::{SoftwareLinkHealth, SoftwareLinkProbeOutcome};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResourceCategory {
@@ -157,6 +159,14 @@ impl fmt::Display for DownloadPlanError {
 
 impl std::error::Error for DownloadPlanError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedSoftwareLink {
+    pub id: String,
+    pub name: String,
+    pub effective_url: String,
+    pub extraction_code: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeDownloadController {
     state: CatalogueState,
@@ -176,6 +186,7 @@ pub struct NativeDownloadController {
     custom_software_categories: Vec<SoftwareCategory>,
     include_official_software: bool,
     software_categories: Vec<SoftwareCategory>,
+    software_link_outcomes: BTreeMap<String, SoftwareLinkProbeOutcome>,
     vmware_tools: Option<OnlineSoftware>,
 }
 
@@ -195,6 +206,7 @@ impl Default for NativeDownloadController {
             custom_software_categories: Vec::new(),
             include_official_software: true,
             software_categories: Vec::new(),
+            software_link_outcomes: BTreeMap::new(),
             vmware_tools: None,
         }
     }
@@ -226,8 +238,69 @@ impl NativeDownloadController {
         self.custom_systems = custom_systems;
         self.custom_software_categories = categories;
         self.include_official_software = false;
+        self.software_link_outcomes.clear();
         self.rebuild_combined_software_categories();
         self.clamp_selections();
+    }
+
+    pub fn reset_software_link_outcomes(&mut self) {
+        self.software_link_outcomes.clear();
+    }
+
+    pub fn set_software_link_outcome(&mut self, id: String, outcome: SoftwareLinkProbeOutcome) {
+        self.software_link_outcomes.insert(id, outcome);
+    }
+
+    pub fn all_software_probe_targets(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for cat in &self.software_categories {
+            for item in &cat.items {
+                let code = item
+                    .custom_spec
+                    .as_ref()
+                    .map(|c| c.extraction_code.trim().to_owned())
+                    .unwrap_or_default();
+                out.push((item.id.clone(), item.download_url.clone(), code));
+            }
+        }
+        out
+    }
+
+    pub fn active_software_health_states(&self) -> Vec<SoftwareLinkHealth> {
+        self.active_software()
+            .iter()
+            .map(|item| {
+                self.software_link_outcomes
+                    .get(&item.id)
+                    .map(|outcome| outcome.health)
+                    .unwrap_or(SoftwareLinkHealth::Checking)
+            })
+            .collect()
+    }
+
+    pub fn selected_software_link(&self) -> Option<SelectedSoftwareLink> {
+        if self.category != ResourceCategory::Software {
+            return None;
+        }
+        let idx = self.selected_software?;
+        let item = self.active_software().get(idx)?;
+        let effective_url = self
+            .software_link_outcomes
+            .get(&item.id)
+            .map(|o| o.effective_url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| item.download_url.clone());
+        let extraction_code = item
+            .custom_spec
+            .as_ref()
+            .map(|c| c.extraction_code.trim().to_owned())
+            .unwrap_or_default();
+        Some(SelectedSoftwareLink {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            effective_url,
+            extraction_code,
+        })
     }
 
     /// Replaces user-configured and locally scanned software categories without touching remote systems/PE lists.
@@ -412,14 +485,23 @@ impl NativeDownloadController {
             ResourceCategory::Software => self
                 .active_software()
                 .iter()
-                .map(|software| ResourceRow {
-                    name: crate::utils::i18n::translate_catalogue(&software.name),
-                    resource_type: software.version.clone().unwrap_or_default(),
-                    size: if software.custom_spec.is_some() {
-                        software.file_size.clone()
-                    } else {
-                        String::new()
-                    },
+                .map(|software| {
+                    let extraction_code = software
+                        .custom_spec
+                        .as_ref()
+                        .map(|spec| spec.extraction_code.trim())
+                        .filter(|code| !code.is_empty());
+                    let code_label = extraction_code.unwrap_or("免密").to_owned();
+                    let status_label = self
+                        .software_link_outcomes
+                        .get(&software.id)
+                        .map(|outcome| outcome.detail.clone())
+                        .unwrap_or_else(|| "正在检测链接...".to_owned());
+                    ResourceRow {
+                        name: crate::utils::i18n::translate_catalogue(&software.name),
+                        resource_type: code_label,
+                        size: status_label,
+                    }
                 })
                 .collect(),
         }
@@ -1057,5 +1139,55 @@ mod tests {
             plan.completion,
             DownloadCompletion::OpenSystemImage(_)
         ));
+    }
+
+    #[test]
+    fn software_link_probe_updates_health_and_effective_url() {
+        let mut controller = NativeDownloadController::default();
+        let entry = crate::core::local_software_catalog::UserSoftwareEntry {
+            id: "qq-1".into(),
+            name: "QQ".into(),
+            category: "聊天与会议".into(),
+            url: "https://im.qq.com/index/#/".into(),
+            extraction_code: String::new(),
+            deploy_kind: lr_core::custom_software_deploy::CustomDeployKind::SmartAuto,
+            custom_silent_args: String::new(),
+            shortcut_target_rel: String::new(),
+            create_desktop_shortcut: true,
+            create_start_menu_shortcut: false,
+            file_size_hint: String::new(),
+        };
+        let cats = crate::core::local_software_catalog::build_user_configured_categories(
+            &crate::core::local_software_catalog::UserSoftwareSourcesConfig {
+                include_official_source: false,
+                items: vec![entry],
+            },
+        );
+        controller.set_custom_master_catalog(Vec::new(), cats);
+        controller.apply_intent(ControllerIntent::SelectCategory(ResourceCategory::Software));
+        assert_eq!(
+            controller.active_software_health_states(),
+            vec![SoftwareLinkHealth::Checking]
+        );
+        assert_eq!(controller.rows()[0].resource_type, "免密");
+        assert_eq!(controller.rows()[0].size, "正在检测链接...");
+
+        controller.set_software_link_outcome(
+            "qq-1".into(),
+            SoftwareLinkProbeOutcome {
+                health: SoftwareLinkHealth::Valid,
+                effective_url: "https://im.qq.com/index/#/".into(),
+                detail: "链接有效".into(),
+            },
+        );
+        controller.apply_intent(ControllerIntent::SelectResource(0));
+        assert_eq!(
+            controller.active_software_health_states(),
+            vec![SoftwareLinkHealth::Valid]
+        );
+        let selected = controller.selected_software_link().unwrap();
+        assert_eq!(selected.name, "QQ");
+        assert_eq!(selected.effective_url, "https://im.qq.com/index/#/");
+        assert!(selected.extraction_code.is_empty());
     }
 }

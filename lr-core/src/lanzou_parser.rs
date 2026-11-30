@@ -1,6 +1,6 @@
 //! 本文件核心作用：纯函数式蓝奏云分享链接识别、剪贴板/批量文本解析、HTML/JS脚本参数与AJAX响应解析器（零网络IO）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use regex::Regex;
@@ -66,6 +66,23 @@ pub struct ParsedShareEntry {
     pub is_lanzou: bool,
 }
 
+/// 蓝奏云内置默认活跃镜像域名列表（按常用可用性排序，遇到屏蔽时依次轮询自愈）。
+pub const DEFAULT_LANZOU_MIRROR_DOMAINS: &[&str] = &[
+    "www.lanzoui.com",
+    "www.lanzoux.com",
+    "www.lanzouw.com",
+    "www.lanzouo.com",
+    "www.lanzouj.com",
+    "www.lanzouq.com",
+    "www.lanzoup.com",
+    "www.lanzouv.com",
+    "www.lanzoue.com",
+    "www.lanzoub.com",
+    "www.lanzouy.com",
+    "pan.lanzou.com",
+    "www.ilanzou.com",
+];
+
 /// 判断 URL 是否属于蓝奏云及其各子域名。
 pub fn is_lanzou_url(raw_url: &str) -> bool {
     let Ok(url) = Url::parse(raw_url.trim()) else {
@@ -78,9 +95,60 @@ pub fn is_lanzou_url(raw_url: &str) -> bool {
         return false;
     };
     let lower = host.to_ascii_lowercase();
-    lower
-        .split('.')
-        .any(|segment| segment.starts_with("lanzou") || segment == "woozooo" || segment == "lanzn")
+    lower.split('.').any(|segment| {
+        segment.starts_with("lanzou")
+            || segment == "woozooo"
+            || segment == "lanzn"
+            || segment == "ilanzou"
+            || segment == "lanpw"
+    })
+}
+
+/// 规范化管理员填入的单个蓝奏云备用域名（可带 `https://` 或路径）。
+pub fn normalize_mirror_domain_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') || host.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(host)
+}
+
+/// 判断 URL 是否为蓝奏云或命中管理员自定义蓝奏云备用域名。
+pub fn is_lanzou_url_with_custom(raw_url: &str, custom_domains: &[String]) -> bool {
+    if is_lanzou_url(raw_url) {
+        return true;
+    }
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    custom_domains.iter().any(|entry| {
+        let Some(norm) = normalize_mirror_domain_entry(entry) else {
+            return false;
+        };
+        let root = norm.strip_prefix("www.").unwrap_or(&norm);
+        host_lower == norm || host_lower == root || host_lower.ends_with(&format!(".{root}"))
+    })
 }
 
 /// 判断是否为蓝奏云文件夹分享链接（路径段以 `b0` 开头）。
@@ -115,6 +183,113 @@ pub fn rewrite_lanzou_host(raw_url: &str, new_host: &str) -> Option<String> {
     let mut url = Url::parse(raw_url.trim()).ok()?;
     url.set_host(Some(new_host)).ok()?;
     Some(url.into())
+}
+
+/// 为同一蓝奏云分享路径生成按优先级排列的候选 URL（原域名 -> 会话可用域名 -> 管理员新增域名 -> 内置域名池）。
+pub fn candidate_lanzou_urls(
+    raw_url: &str,
+    custom_domains: &[String],
+    preferred_host: Option<&str>,
+) -> Vec<String> {
+    let trimmed = raw_url.trim();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let mut push_unique = |candidate: String| {
+        let key = candidate.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(candidate);
+        }
+    };
+
+    if !trimmed.is_empty() {
+        push_unique(trimmed.to_owned());
+    }
+
+    let orig_sub = Url::parse(trimmed).ok().and_then(|u| {
+        let host = u.host_str()?.to_ascii_lowercase();
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() >= 3 && !labels[0].is_empty() && labels[0] != "www" {
+            Some(labels[0].to_owned())
+        } else {
+            None
+        }
+    });
+
+    if let Some(pref) = preferred_host.and_then(normalize_mirror_domain_entry) {
+        if let Some(rewritten) = rewrite_lanzou_host(trimmed, &pref) {
+            push_unique(rewritten);
+        }
+    }
+
+    for custom in custom_domains {
+        if let Some(norm) = normalize_mirror_domain_entry(custom) {
+            if norm.split('.').count() == 2 {
+                if let Some(sub) = &orig_sub {
+                    if let Some(rewritten) = rewrite_lanzou_host(trimmed, &format!("{sub}.{norm}"))
+                    {
+                        push_unique(rewritten);
+                    }
+                }
+                if let Some(rewritten) = rewrite_lanzou_host(trimmed, &format!("www.{norm}")) {
+                    push_unique(rewritten);
+                }
+            } else if let Some(rewritten) = rewrite_lanzou_host(trimmed, &norm) {
+                push_unique(rewritten);
+            }
+        }
+    }
+
+    for &mirror in DEFAULT_LANZOU_MIRROR_DOMAINS {
+        if let Some(rewritten) = rewrite_lanzou_host(trimmed, mirror) {
+            push_unique(rewritten);
+        }
+    }
+
+    out
+}
+
+/// 蓝奏云分享页面HTML判活分类结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SharePageVerdict {
+    ValidShare,
+    AntiBotChallenge,
+    DeadShare(String),
+}
+
+/// 根据蓝奏云页面返回的 HTML 区分“有效分享”“人机风控”与“文件取消/失效”。
+pub fn classify_lanzou_share_html(html: &str) -> SharePageVerdict {
+    for dead_phrase in [
+        "文件取消分享了",
+        "文件不存在",
+        "已经被删除",
+        "分享已取消",
+        "外链不存在",
+        "链接错误",
+        "来晚啦",
+    ] {
+        if html.contains(dead_phrase) {
+            return SharePageVerdict::DeadShare(dead_phrase.to_owned());
+        }
+    }
+
+    if detect_antibot_challenge(html) {
+        return SharePageVerdict::AntiBotChallenge;
+    }
+
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("ajaxm.php")
+        || lower.contains("filemoreajax.php")
+        || lower.contains("<iframe")
+        || lower.contains("passwddiv")
+        || html.contains("输入密码")
+        || lower.contains("class=\"dname\"")
+        || html.contains("蓝奏")
+    {
+        SharePageVerdict::ValidShare
+    } else {
+        SharePageVerdict::DeadShare("未识别到有效分享页面".to_owned())
+    }
 }
 
 /// 解析单行或剪贴板分享文本（如 `"微信 https://wwp.lanzouv.com/ixxx 密码:6688"`）。
@@ -894,5 +1069,53 @@ mod tests {
             extract_ajaxm_request(waf_html, ""),
             Err(LanzouParseError::AntiBotChallenge)
         ));
+        assert_eq!(
+            classify_lanzou_share_html(waf_html),
+            SharePageVerdict::AntiBotChallenge
+        );
+    }
+
+    #[test]
+    fn generates_ordered_mirror_candidates_with_custom_and_preferred_domains() {
+        let custom = vec![
+            "https://lanzou99.com/abc".to_owned(),
+            "pan.mybox.cn".to_owned(),
+        ];
+        assert_eq!(
+            normalize_mirror_domain_entry("https://lanzou99.com/abc").as_deref(),
+            Some("lanzou99.com")
+        );
+        assert!(is_lanzou_url_with_custom(
+            "https://sub.lanzou99.com/iTest",
+            &custom
+        ));
+        assert!(is_lanzou_url_with_custom(
+            "https://www.ilanzou.com/iTest",
+            &[]
+        ));
+
+        let list = candidate_lanzou_urls(
+            "https://wwp.lanzous.com/iTest01",
+            &custom,
+            Some("www.lanzouw.com"),
+        );
+        assert_eq!(list[0], "https://wwp.lanzous.com/iTest01");
+        assert_eq!(list[1], "https://www.lanzouw.com/iTest01");
+        assert!(list.iter().any(|u| u == "https://wwp.lanzou99.com/iTest01"));
+        assert!(list.iter().any(|u| u == "https://www.lanzou99.com/iTest01"));
+        assert!(list.iter().any(|u| u == "https://pan.mybox.cn/iTest01"));
+        assert!(list.iter().any(|u| u == "https://www.lanzoui.com/iTest01"));
+    }
+
+    #[test]
+    fn classifies_valid_and_dead_lanzou_share_pages() {
+        assert_eq!(
+            classify_lanzou_share_html("<div>文件取消分享了，请检查链接</div>"),
+            SharePageVerdict::DeadShare("文件取消分享了".into())
+        );
+        assert_eq!(
+            classify_lanzou_share_html("<div id=\"passwddiv\">输入密码下载</div>"),
+            SharePageVerdict::ValidShare
+        );
     }
 }

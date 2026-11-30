@@ -215,22 +215,18 @@ pub fn build_user_configured_categories(
                 "蓝奏云(密码)"
             }
         } else {
-            "直链"
+            "网盘/官网"
         };
-        let size_badge = if entry.file_size_hint.trim().is_empty() {
+        let size_badge = if code.is_empty() {
             source_badge.to_owned()
         } else {
-            format!("{source_badge} · {}", entry.file_size_hint.trim())
+            format!("{source_badge} · 提取码 {code}")
         };
         let subdir = sanitize_subdir_name(name, &id);
-        let description = match deploy_kind {
-            CustomDeployKind::SmartAuto => {
-                format!("{source_badge} · 下载后智能识别安装包/解压便携/单文件")
-            }
-            CustomDeployKind::Installer => format!("{source_badge} · 静默安装包"),
-            CustomDeployKind::ArchivePortable => format!("{source_badge} · 压缩包绿色解压部署"),
-            CustomDeployKind::SingleExePortable => format!("{source_badge} · 单文件工具归档"),
-            CustomDeployKind::FolderPortable => format!("{source_badge} · 目录便携部署"),
+        let description = if code.is_empty() {
+            format!("{source_badge} · 免密直达")
+        } else {
+            format!("{source_badge} · 提取码 {code}")
         };
 
         let software = OnlineSoftware {
@@ -239,12 +235,10 @@ pub fn build_user_configured_categories(
             description,
             update_date: String::new(),
             file_size: size_badge,
-            version: Some(match deploy_kind {
-                CustomDeployKind::SmartAuto => "智能安装".to_owned(),
-                CustomDeployKind::Installer => "安装包".to_owned(),
-                CustomDeployKind::ArchivePortable => "压缩便携".to_owned(),
-                CustomDeployKind::SingleExePortable => "单文件".to_owned(),
-                CustomDeployKind::FolderPortable => "目录便携".to_owned(),
+            version: Some(if code.is_empty() {
+                "免密".to_owned()
+            } else {
+                code.clone()
             }),
             icon_url: None,
             download_url: url_trimmed.to_owned(),
@@ -1149,7 +1143,7 @@ fn slugify_ascii_id(raw: &str) -> String {
 }
 
 fn default_master_schema_version() -> u32 {
-    3
+    4
 }
 
 fn default_admin_salt_value() -> String {
@@ -1257,6 +1251,8 @@ pub struct CustomMasterCatalog {
     pub software_categories: Vec<ManagedSoftwareCategory>,
     #[serde(default)]
     pub custom_systems: Vec<CustomSystemImageEntry>,
+    #[serde(default)]
+    pub custom_lanzou_domains: Vec<String>,
 }
 
 impl Default for CustomMasterCatalog {
@@ -1268,6 +1264,7 @@ impl Default for CustomMasterCatalog {
             location: SoftwareInstallLocationConfig::default(),
             software_categories: default_managed_software_categories(),
             custom_systems: Vec::new(),
+            custom_lanzou_domains: Vec::new(),
         }
     }
 }
@@ -1302,14 +1299,24 @@ pub fn default_managed_software_categories() -> Vec<ManagedSoftwareCategory> {
 
 impl CustomMasterCatalog {
     pub fn normalize(&mut self) {
-        if self.schema_version < 3 {
-            self.schema_version = 3;
+        if self.schema_version < 4 {
+            self.schema_version = 4;
         }
         if self.admin_salt.trim().is_empty() || self.admin_password_sha256.trim().len() != 64 {
             self.admin_salt = default_admin_salt_value();
             self.admin_password_sha256 = default_admin_hash_value();
         }
         self.location.custom_directory = self.location.custom_directory.trim().to_string();
+
+        let mut normalized_domains = Vec::new();
+        for domain in &self.custom_lanzou_domains {
+            if let Some(norm) = lr_core::lanzou_parser::normalize_mirror_domain_entry(domain) {
+                if !normalized_domains.iter().any(|existing| existing == &norm) {
+                    normalized_domains.push(norm);
+                }
+            }
+        }
+        self.custom_lanzou_domains = normalized_domains;
 
         for (cat_idx, cat) in self.software_categories.iter_mut().enumerate() {
             cat.name = cat.name.trim().to_string();
@@ -1601,6 +1608,13 @@ pub fn scan_master_and_local_software_categories(
     (catalog, categories, true)
 }
 
+/// 仅扫描本地离线 `custom_apps` 目录用于“系统安装 -> 预装应用”（网页链接+提取码类软件仅在前台手动打开）。
+pub fn scan_local_only_preinstall_categories() -> Vec<SoftwareCategory> {
+    executable_custom_apps_root()
+        .map(|root| scan_local_software_categories(&root))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,6 +1841,11 @@ mod tests {
                 file_size_hint: "10 MB".to_string(),
             });
 
+        catalog.custom_lanzou_domains = vec![
+            "https://lanzouy.com/abc".to_string(),
+            "lanzouy.com".to_string(),
+            "pan.lanzou99.cn".to_string(),
+        ];
         save_master_catalog_at(&vault_path, &catalog).unwrap();
         let raw_bytes = std::fs::read(&vault_path).unwrap();
         assert!(raw_bytes.starts_with(lr_core::admin_vault::VAULT_MAGIC));
@@ -1837,6 +1856,10 @@ mod tests {
         assert!(!verify_master_catalog_password(&loaded, new_secret));
         assert_eq!(loaded.custom_systems.len(), 1);
         assert!(loaded.custom_systems[0].is_win11());
+        assert_eq!(
+            loaded.custom_lanzou_domains,
+            vec!["lanzouy.com".to_string(), "pan.lanzou99.cn".to_string()]
+        );
 
         update_master_catalog_password(&mut loaded, old_secret, new_secret).unwrap();
         save_master_catalog_at(&vault_path, &loaded).unwrap();

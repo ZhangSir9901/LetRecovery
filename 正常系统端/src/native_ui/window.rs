@@ -285,6 +285,7 @@ const WM_EASY_CATALOGUE_READY: u32 = 0x8009;
 const WM_REMOTE_IMAGE_INFO_READY: u32 = 0x800a;
 const WM_APP_UPDATE_READY: u32 = 0x800b;
 const WM_OPEN_ADMIN_CONSOLE: u32 = 0x800c;
+const WM_SOFTWARE_PROBE_RESULT: u32 = 0x800d;
 const BACKUP_TIMER_ID: usize = 1;
 const DOWNLOAD_TIMER_ID: usize = 2;
 const INSTALL_TIMER_ID: usize = 3;
@@ -296,6 +297,13 @@ const PARTITION_REFRESH_TIMER_ID: usize = 8;
 const ADVANCED_SCROLL_TIMER_ID: usize = 9;
 const PE_MAINTENANCE_ANIMATION_TIMER_ID: usize = 10;
 const APP_UPDATE_RETRY_TIMER_ID: usize = 11;
+const BREATHING_LIGHT_TIMER_ID: usize = 12;
+
+struct SoftwareProbeMessage {
+    generation: u64,
+    id: String,
+    outcome: crate::download::lanzou::SoftwareLinkProbeOutcome,
+}
 const PE_MAINTENANCE_ANIMATION_INTERVAL_MS: u32 = 16;
 const INSTALL_VOLUME_LAYOUT_TICK_MS: u32 = 40;
 const INSTALL_VOLUME_LAYOUT_FRAMES: u8 = 3;
@@ -3032,6 +3040,9 @@ struct NativeWindow {
     admin_authenticated: bool,
     admin_auth_dialog: Option<NativeAdminAuthDialog>,
     software_manager_dialog: Option<NativeSoftwareManagerDialog>,
+    custom_lanzou_domains: Vec<String>,
+    software_probe_generation: u64,
+    breathing_phase: f32,
     /// Session-only distinction between an untouched empty default and an operator who explicitly
     /// applied an empty selection. A later dialog open must never re-check applications that the
     /// operator deliberately cleared.
@@ -3268,6 +3279,9 @@ impl NativeWindow {
             admin_authenticated: false,
             admin_auth_dialog: None,
             software_manager_dialog: None,
+            custom_lanzou_domains: Vec::new(),
+            software_probe_generation: 0,
+            breathing_phase: 0.0,
             preinstall_selection_user_set: false,
             appx_dialog: None,
             appx_generation: 0,
@@ -4331,11 +4345,14 @@ impl NativeWindow {
                 name_column: &crate::tr!("名称"),
                 type_column: &crate::tr!("类型"),
                 size_column: &crate::tr!("大小"),
+                code_column: &crate::tr!("提取码"),
+                status_column: &crate::tr!("链接状态"),
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
+                open_link: &crate::tr!("打开链接"),
             },
         )?;
         download.apply_theme(self.palette);
@@ -4353,6 +4370,7 @@ impl NativeWindow {
         set_text(download.save_path, &default_download_path.to_string_lossy());
         self.download_page = Some(download);
         self.reload_custom_software_sources();
+        self.spawn_software_link_probes(hwnd);
 
         let mut easy = EasyModePage::create(
             hwnd,
@@ -4495,9 +4513,11 @@ impl NativeWindow {
             }
             ResourceCategory::Software => {
                 if self.download_controller.rows().is_empty() {
-                    crate::tr!("当前分类暂无自用软件。")
+                    crate::tr!("当前分类暂无软件。")
                 } else {
-                    crate::tr!("选择要下载或安装的常用软件。")
+                    crate::tr!(
+                        "选择软件后点击“打开链接”（或双击）用浏览器打开，有提取码将自动复制。"
+                    )
                 }
             }
             ResourceCategory::SystemImage => {
@@ -6209,6 +6229,7 @@ impl NativeWindow {
         } else if manage_redraw {
             let _ = InvalidateRect(hwnd, None, false);
         }
+        self.update_breathing_timer(hwnd);
         redraw::ui_detail_dump_children(hwnd, "切换页面后可见子窗口");
     }
 
@@ -6817,13 +6838,111 @@ impl NativeWindow {
     }
 
     fn merged_preinstall_categories(&self) -> Vec<crate::download::config::SoftwareCategory> {
-        // 定制版仅展示管理员在总控制台配置或 custom_apps 本地放入的软件，绝不混入作者原版软件。
-        crate::core::local_software_catalog::scan_master_and_local_software_categories(false).1
+        // 仅扫描本地离线 custom_apps 目录用于系统重装预装；网页链接+提取码类软件仅在前台手动打开。
+        crate::core::local_software_catalog::scan_local_only_preinstall_categories()
+    }
+
+    unsafe fn sync_download_breathing_dots(&self) {
+        let Some(page) = &self.download_page else {
+            return;
+        };
+        if page.selected_tab() == DownloadTab::Software {
+            let dots: Vec<theme::BreathingDotState> = self
+                .download_controller
+                .active_software_health_states()
+                .into_iter()
+                .map(|health| match health {
+                    crate::download::lanzou::SoftwareLinkHealth::Checking => {
+                        theme::BreathingDotState::Checking
+                    }
+                    crate::download::lanzou::SoftwareLinkHealth::Valid => {
+                        theme::BreathingDotState::Valid
+                    }
+                    crate::download::lanzou::SoftwareLinkHealth::Warning => {
+                        theme::BreathingDotState::Warning
+                    }
+                    crate::download::lanzou::SoftwareLinkHealth::Invalid => {
+                        theme::BreathingDotState::Invalid
+                    }
+                })
+                .collect();
+            theme::set_list_view_breathing_dots(page.resources, dots, self.breathing_phase);
+        } else {
+            theme::clear_list_view_breathing_dots(page.resources);
+        }
+        let _ = InvalidateRect(page.resources, None, false);
+    }
+
+    unsafe fn update_breathing_timer(&self, hwnd: HWND) {
+        let active = self.page == Page::Download
+            && self
+                .download_page
+                .as_ref()
+                .is_some_and(|p| p.selected_tab() == DownloadTab::Software)
+            && !self.download_controller.rows().is_empty();
+        if active {
+            let _ = SetTimer(hwnd, BREATHING_LIGHT_TIMER_ID, 80, None);
+        } else {
+            let _ = KillTimer(hwnd, BREATHING_LIGHT_TIMER_ID);
+        }
+    }
+
+    unsafe fn spawn_software_link_probes(&mut self, hwnd: HWND) {
+        self.software_probe_generation = self.software_probe_generation.wrapping_add(1);
+        let generation = self.software_probe_generation;
+        #[cfg(feature = "non-elevated-tests")]
+        {
+            let _ = (hwnd, generation);
+        }
+        #[cfg(not(feature = "non-elevated-tests"))]
+        {
+            use std::sync::atomic::AtomicUsize;
+            let targets = self.download_controller.all_software_probe_targets();
+            if targets.is_empty() {
+                return;
+            }
+            let queue = Arc::new(targets);
+            let cursor = Arc::new(AtomicUsize::new(0));
+            let custom_domains = Arc::new(self.custom_lanzou_domains.clone());
+            let target_hwnd = hwnd.0 as usize;
+            let worker_count = queue.len().min(4);
+            for _ in 0..worker_count {
+                let queue = Arc::clone(&queue);
+                let cursor = Arc::clone(&cursor);
+                let domains = Arc::clone(&custom_domains);
+                std::thread::spawn(move || loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some((id, url, code)) = queue.get(idx).cloned() else {
+                        break;
+                    };
+                    let outcome =
+                        crate::download::lanzou::probe_software_link(&url, &code, &domains);
+                    let payload = Box::new(SoftwareProbeMessage {
+                        generation,
+                        id,
+                        outcome,
+                    });
+                    let raw = Box::into_raw(payload) as isize;
+                    if PostMessageW(
+                        HWND(target_hwnd as *mut _),
+                        WM_SOFTWARE_PROBE_RESULT,
+                        WPARAM(0),
+                        LPARAM(raw),
+                    )
+                    .is_err()
+                    {
+                        drop(unsafe { Box::from_raw(raw as *mut SoftwareProbeMessage) });
+                        break;
+                    }
+                });
+            }
+        }
     }
 
     unsafe fn reload_custom_software_sources(&mut self) {
         let (catalog, categories, _) =
             crate::core::local_software_catalog::scan_master_and_local_software_categories(true);
+        self.custom_lanzou_domains = catalog.custom_lanzou_domains.clone();
         self.download_controller
             .set_custom_master_catalog(catalog.enabled_custom_systems(), categories);
         if let Some(page) = &mut self.download_page {
@@ -6841,15 +6960,87 @@ impl NativeWindow {
                 page.set_status(&status);
             } else if page.selected_tab() == DownloadTab::Software {
                 let status = if self.download_controller.rows().is_empty() {
-                    crate::tr!("当前分类暂无自用软件。")
+                    crate::tr!("当前分类暂无软件。")
                 } else {
-                    crate::tr!("选择要下载或安装的常用软件。")
+                    crate::tr!(
+                        "选择软件后点击“打开链接”（或双击）用浏览器打开，有提取码将自动复制。"
+                    )
                 };
                 page.set_status(&status);
             }
         }
+        self.sync_download_breathing_dots();
         if self.handles.is_some() {
             self.update_advanced_install_context();
+        }
+    }
+
+    unsafe fn open_selected_software_link(&mut self) {
+        let Some(page) = &self.download_page else {
+            return;
+        };
+        if let Some(index) = page.selected_resource() {
+            let _ = self
+                .download_controller
+                .apply_intent(ControllerIntent::SelectResource(index));
+        }
+        let Some(selected) = self.download_controller.selected_software_link() else {
+            page.set_status(&crate::tr!("请先在列表中选择一款软件。"));
+            return;
+        };
+        let Ok(parsed) = reqwest::Url::parse(selected.effective_url.trim()) else {
+            page.set_status(&crate::tr!("链接格式无效：{}", selected.effective_url));
+            return;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            page.set_status(&crate::tr!("仅支持打开 http/https 链接。"));
+            return;
+        }
+        let code = selected.extraction_code.trim();
+        let copied_ok = if !code.is_empty() {
+            clipboard_win::set_clipboard_string(code).is_ok()
+        } else {
+            false
+        };
+        let url_wide = wide(parsed.as_str());
+        let launched = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (launched.0 as isize) <= 32 {
+            page.set_status(&crate::tr!(
+                "调用默认浏览器打开 {} 失败，请手动访问：{}",
+                selected.name,
+                parsed.as_str()
+            ));
+            return;
+        }
+        if !code.is_empty() {
+            if copied_ok {
+                page.set_status(&crate::tr!(
+                    "已复制提取码 [{}] 并在浏览器打开「{}」：{}",
+                    code,
+                    selected.name,
+                    parsed.as_str()
+                ));
+            } else {
+                page.set_status(&crate::tr!(
+                    "已在浏览器打开「{}」（提取码：{}）：{}",
+                    selected.name,
+                    code,
+                    parsed.as_str()
+                ));
+            }
+        } else {
+            page.set_status(&crate::tr!(
+                "已在浏览器打开「{}」：{}",
+                selected.name,
+                parsed.as_str()
+            ));
         }
     }
 
@@ -7600,9 +7791,9 @@ impl NativeWindow {
                         }
                         DownloadTab::Software => {
                             let status = if self.download_controller.rows().is_empty() {
-                                crate::tr!("当前分类暂无自用软件。")
+                                crate::tr!("当前分类暂无软件。")
                             } else {
-                                crate::tr!("选择要下载或安装的常用软件。")
+                                crate::tr!("选择软件后点击“打开链接”（或双击）用浏览器打开，有提取码将自动复制。")
                             };
                             page.set_status(&status);
                         }
@@ -7611,6 +7802,8 @@ impl NativeWindow {
                         let _ = InvalidateRect(button, None, true);
                     }
                 }
+                self.sync_download_breathing_dots();
+                self.update_breathing_timer(hwnd);
                 redraw::resume_client(hwnd, transition);
                 redraw::ui_detail_dump_children(hwnd, "下载页切换标签后可见子窗口");
             }
@@ -7622,6 +7815,22 @@ impl NativeWindow {
                 }
             }
             DownloadIntent::RefreshCatalogue => {
+                let active_tab = self
+                    .download_page
+                    .as_ref()
+                    .map(|p| p.selected_tab())
+                    .unwrap_or_default();
+                if active_tab == DownloadTab::Software {
+                    self.download_controller.reset_software_link_outcomes();
+                    self.reload_custom_software_sources();
+                    self.spawn_software_link_probes(hwnd);
+                    self.update_breathing_timer(hwnd);
+                    return;
+                }
+                if active_tab == DownloadTab::CustomSystemImage {
+                    self.reload_custom_software_sources();
+                    return;
+                }
                 self.reload_custom_software_sources();
                 if self.catalogue_messages.is_some() {
                     return;
@@ -7654,6 +7863,10 @@ impl NativeWindow {
                 }
             }
             DownloadIntent::DownloadSelected | DownloadIntent::InstallSelected => {
+                if self.download_controller.category() == ResourceCategory::Software {
+                    self.open_selected_software_link();
+                    return;
+                }
                 let Some(page) = &self.download_page else {
                     return;
                 };
@@ -10539,6 +10752,8 @@ impl NativeWindow {
                 }
                 self.software_manager_dialog = None;
                 self.reload_custom_software_sources();
+                self.spawn_software_link_probes(hwnd);
+                self.update_breathing_timer(hwnd);
                 let updated_cats = self.merged_preinstall_categories();
                 if let Some(pre) = &mut self.preinstall_dialog {
                     pre.reload_categories_and_location(updated_cats, &catalog.location);
@@ -14102,11 +14317,14 @@ impl NativeWindow {
                 name_column: &crate::tr!("名称"),
                 type_column: &crate::tr!("类型"),
                 size_column: &crate::tr!("大小"),
+                code_column: &crate::tr!("提取码"),
+                status_column: &crate::tr!("链接状态"),
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
+                open_link: &crate::tr!("打开链接"),
             });
         }
         if let Some(page) = &mut self.easy_page {
@@ -15693,6 +15911,34 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_SOFTWARE_PROBE_RESULT => {
+            let msg = Box::from_raw(lparam.0 as *mut SoftwareProbeMessage);
+            if let Some(state) = state {
+                if msg.generation == state.software_probe_generation {
+                    state
+                        .download_controller
+                        .set_software_link_outcome(msg.id, msg.outcome);
+                    let is_sw_tab = state
+                        .download_page
+                        .as_ref()
+                        .is_some_and(|p| p.selected_tab() == DownloadTab::Software);
+                    if is_sw_tab {
+                        let prev_sel = state
+                            .download_page
+                            .as_ref()
+                            .and_then(|p| p.selected_resource());
+                        if let Some(page) = &state.download_page {
+                            page.replace_rows(&state.download_controller.rows());
+                            if let Some(sel) = prev_sel {
+                                page.select_resource(sel);
+                            }
+                        }
+                        state.sync_download_breathing_dots();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_EASY_CATALOGUE_READY => {
             if let Some(state) = state {
                 let message = Box::from_raw(lparam.0 as *mut EasyCatalogueMessage);
@@ -16351,6 +16597,29 @@ unsafe extern "system" fn window_proc(
                     if !keep_scrolling {
                         let _ = KillTimer(hwnd, ADVANCED_SCROLL_TIMER_ID);
                     }
+                } else if wparam.0 == BREATHING_LIGHT_TIMER_ID {
+                    state.breathing_phase = (state.breathing_phase + 0.24) % std::f32::consts::TAU;
+                    if let Some(page) = &state.download_page {
+                        if state.page == Page::Download
+                            && page.selected_tab() == DownloadTab::Software
+                        {
+                            theme::update_list_view_breathing_phase(
+                                page.resources,
+                                state.breathing_phase,
+                            );
+                            let strip = RECT {
+                                left: 0,
+                                top: 0,
+                                right: (32 * state.dpi.max(96) as i32 / 96).max(24),
+                                bottom: 4096,
+                            };
+                            let _ = InvalidateRect(page.resources, Some(&strip), false);
+                        } else {
+                            let _ = KillTimer(hwnd, BREATHING_LIGHT_TIMER_ID);
+                        }
+                    } else {
+                        let _ = KillTimer(hwnd, BREATHING_LIGHT_TIMER_ID);
+                    }
                 }
                 if state.close_after_task && !state.has_active_long_task() {
                     let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -16517,6 +16786,8 @@ unsafe extern "system" fn window_proc(
                         if let Some(page) = &state.download_page {
                             page.replace_rows(&state.download_controller.rows());
                         }
+                        state.sync_download_breathing_dots();
+                        state.update_breathing_timer(hwnd);
                     }
                 } else if header.idFrom == ID_RESOURCE_LIST as usize
                     && header.code == LVN_ITEMCHANGED
@@ -16530,6 +16801,11 @@ unsafe extern "system" fn window_proc(
                             .download_controller
                             .apply_intent(ControllerIntent::SelectResource(index));
                     }
+                } else if header.idFrom == ID_RESOURCE_LIST as usize
+                    && header.code == ((-3i32) as u32)
+                    && state.download_controller.category() == ResourceCategory::Software
+                {
+                    state.open_selected_software_link();
                 }
             }
             LRESULT(0)
@@ -16732,6 +17008,7 @@ unsafe extern "system" fn window_proc(
             let _ = KillTimer(hwnd, HARDWARE_COPY_TIMER_ID);
             let _ = KillTimer(hwnd, INSTALL_VOLUME_LAYOUT_TIMER_ID);
             let _ = KillTimer(hwnd, PARTITION_REFRESH_TIMER_ID);
+            let _ = KillTimer(hwnd, BREATHING_LIGHT_TIMER_ID);
             crate::utils::dprk_easter_egg::shutdown();
             PostQuitMessage(0);
             LRESULT(0)

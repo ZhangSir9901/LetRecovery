@@ -127,11 +127,14 @@ pub struct DownloadLabels<'a> {
     pub name_column: &'a str,
     pub type_column: &'a str,
     pub size_column: &'a str,
+    pub code_column: &'a str,
+    pub status_column: &'a str,
     pub save_path: &'a str,
     pub browse: &'a str,
     pub refresh: &'a str,
     pub download: &'a str,
     pub install: &'a str,
+    pub open_link: &'a str,
 }
 
 /// Coordinates are logical pixels and are scaled by the caller-provided DPI.
@@ -166,24 +169,27 @@ fn download_column_widths(tab: DownloadTab, list_width: i32, dpi: u32) -> Downlo
     // column is deliberately compact: catalogue names benefit most from the
     // available width, especially after translation or at low resolutions.
     let usable_width = (list_width - s(20)).max(0);
-    let desired_trailing_width = match tab {
-        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => s(112),
-        DownloadTab::Software => s(132),
-    };
-    let trailing_width = desired_trailing_width.min(usable_width * 2 / 5);
-    let name_width = (usable_width - trailing_width).max(0);
-
     match tab {
-        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => DownloadColumnWidths {
-            name: name_width,
-            resource_type: trailing_width,
-            size: 0,
-        },
-        DownloadTab::Software => DownloadColumnWidths {
-            name: name_width,
-            resource_type: 0,
-            size: trailing_width,
-        },
+        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => {
+            let desired_trailing_width = s(112);
+            let trailing_width = desired_trailing_width.min(usable_width * 2 / 5);
+            let name_width = (usable_width - trailing_width).max(0);
+            DownloadColumnWidths {
+                name: name_width,
+                resource_type: trailing_width,
+                size: 0,
+            }
+        }
+        DownloadTab::Software => {
+            let code_width = s(96).min(usable_width / 4);
+            let status_width = s(210).min(usable_width * 2 / 5);
+            let name_width = (usable_width - code_width - status_width).max(0);
+            DownloadColumnWidths {
+                name: name_width,
+                resource_type: code_width,
+                size: status_width,
+            }
+        }
     }
 }
 
@@ -191,6 +197,7 @@ fn download_vertical_layout(
     rect: PageRect,
     dpi: u32,
     requested_status_height: i32,
+    show_save_path_row: bool,
 ) -> DownloadVerticalLayout {
     let s = |value: i32| value * dpi.max(1) as i32 / 96;
     let height = rect.height.max(0);
@@ -198,7 +205,11 @@ fn download_vertical_layout(
     let gap = s(8);
     let page_bottom = rect.y + height;
     let actions_y = (page_bottom - button_height).max(rect.y);
-    let field_y = (actions_y - gap - button_height).max(rect.y);
+    let field_y = if show_save_path_row {
+        (actions_y - gap - button_height).max(rect.y)
+    } else {
+        actions_y
+    };
     let status_y = (rect.y + button_height + s(10)).min(page_bottom);
     let status_bottom = (field_y - gap).max(status_y);
     let status_height = requested_status_height
@@ -232,6 +243,12 @@ pub struct DownloadPage {
     dpi: Cell<u32>,
     font: Cell<HFONT>,
     status_text: RefCell<String>,
+    type_col_label: RefCell<String>,
+    size_col_label: RefCell<String>,
+    code_col_label: RefCell<String>,
+    status_col_label: RefCell<String>,
+    install_label: RefCell<String>,
+    open_link_label: RefCell<String>,
     last_rect: Cell<PageRect>,
 }
 
@@ -354,6 +371,12 @@ impl DownloadPage {
             dpi: Cell::new(96),
             font: Cell::new(font),
             status_text: RefCell::new(labels.status_ready.to_owned()),
+            type_col_label: RefCell::new(labels.type_column.to_owned()),
+            size_col_label: RefCell::new(labels.size_column.to_owned()),
+            code_col_label: RefCell::new(labels.code_column.to_owned()),
+            status_col_label: RefCell::new(labels.status_column.to_owned()),
+            install_label: RefCell::new(labels.install.to_owned()),
+            open_link_label: RefCell::new(labels.open_link.to_owned()),
             last_rect: Cell::new(PageRect::default()),
         };
         page.apply_font(font);
@@ -367,20 +390,45 @@ impl DownloadPage {
 
     pub fn select_tab(&mut self, tab: DownloadTab) {
         self.selected_tab = tab;
+        let is_software = tab == DownloadTab::Software;
         unsafe {
             let _ = ShowWindow(
                 self.software_categories,
-                if tab == DownloadTab::Software {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
+                if is_software { SW_SHOW } else { SW_HIDE },
             );
+            let save_vis = if is_software { SW_HIDE } else { SW_SHOW };
+            let _ = ShowWindow(self.save_path_label, save_vis);
+            let _ = ShowWindow(self.save_path, save_vis);
+            let _ = ShowWindow(self.browse, save_vis);
+            let _ = ShowWindow(self.download, save_vis);
+            if is_software {
+                set_text(self.install, &self.open_link_label.borrow());
+                set_column_titles(
+                    self.resources,
+                    &self.code_col_label.borrow(),
+                    &self.status_col_label.borrow(),
+                );
+            } else {
+                set_text(self.install, &self.install_label.borrow());
+                set_column_titles(
+                    self.resources,
+                    &self.type_col_label.borrow(),
+                    &self.size_col_label.borrow(),
+                );
+            }
             self.layout(self.last_rect.get(), self.dpi.get());
         }
     }
 
     pub unsafe fn relocalize(&self, labels: &DownloadLabels<'_>) {
+        self.type_col_label.replace(labels.type_column.to_owned());
+        self.size_col_label.replace(labels.size_column.to_owned());
+        self.code_col_label.replace(labels.code_column.to_owned());
+        self.status_col_label
+            .replace(labels.status_column.to_owned());
+        self.install_label.replace(labels.install.to_owned());
+        self.open_link_label.replace(labels.open_link.to_owned());
+
         for (control, label) in self.tabs.into_iter().zip([
             labels.custom_system_tab,
             labels.system_tab,
@@ -393,8 +441,23 @@ impl DownloadPage {
         set_text(self.browse, labels.browse);
         set_text(self.refresh, labels.refresh);
         set_text(self.download, labels.download);
-        set_text(self.install, labels.install);
-        update_columns(self.resources, labels);
+        if self.selected_tab == DownloadTab::Software {
+            set_text(self.install, labels.open_link);
+            update_columns(
+                self.resources,
+                labels.name_column,
+                labels.code_column,
+                labels.status_column,
+            );
+        } else {
+            set_text(self.install, labels.install);
+            update_columns(
+                self.resources,
+                labels.name_column,
+                labels.type_column,
+                labels.size_column,
+            );
+        }
     }
 
     pub unsafe fn replace_rows(&self, rows: &[ResourceRow]) {
@@ -437,6 +500,10 @@ impl DownloadPage {
             .0,
         )
         .ok()
+    }
+
+    pub unsafe fn select_resource(&self, index: usize) {
+        set_selected_list_item(self.resources, index);
     }
 
     pub unsafe fn selected_resource(&self) -> Option<usize> {
@@ -498,7 +565,8 @@ impl DownloadPage {
             .height
             .max(s(22))
         };
-        let vertical = download_vertical_layout(rect, dpi, status_height);
+        let show_save_path_row = self.selected_tab != DownloadTab::Software;
+        let vertical = download_vertical_layout(rect, dpi, status_height, show_save_path_row);
         let _ = MoveWindow(
             self.status,
             rect.x,
@@ -633,6 +701,12 @@ impl DownloadPage {
         if visible && self.selected_tab != DownloadTab::Software {
             let _ = ShowWindow(self.software_categories, SW_HIDE);
         }
+        if visible && self.selected_tab == DownloadTab::Software {
+            let _ = ShowWindow(self.save_path_label, SW_HIDE);
+            let _ = ShowWindow(self.save_path, SW_HIDE);
+            let _ = ShowWindow(self.browse, SW_HIDE);
+            let _ = ShowWindow(self.download, SW_HIDE);
+        }
     }
 
     pub unsafe fn apply_font(&self, font: HFONT) {
@@ -741,11 +815,25 @@ unsafe fn insert_columns(list: HWND, labels: &DownloadLabels<'_>) {
     }
 }
 
-unsafe fn update_columns(list: HWND, labels: &DownloadLabels<'_>) {
-    for (index, title) in [labels.name_column, labels.type_column, labels.size_column]
-        .into_iter()
-        .enumerate()
-    {
+unsafe fn set_column_titles(list: HWND, col1: &str, col2: &str) {
+    for (index, title) in [(1usize, col1), (2usize, col2)] {
+        let mut text = wide(title);
+        let mut column = LVCOLUMNW {
+            mask: LVCF_TEXT,
+            pszText: PWSTR(text.as_mut_ptr()),
+            ..Default::default()
+        };
+        let _ = SendMessageW(
+            list,
+            0x1060,
+            WPARAM(index),
+            LPARAM((&mut column as *mut LVCOLUMNW) as isize),
+        );
+    }
+}
+
+unsafe fn update_columns(list: HWND, name_col: &str, col1: &str, col2: &str) {
+    for (index, title) in [name_col, col1, col2].into_iter().enumerate() {
         let mut text = wide(title);
         let mut column = LVCOLUMNW {
             mask: LVCF_TEXT,
@@ -817,7 +905,7 @@ mod tests {
                 192,
             ),
         ] {
-            let layout = download_vertical_layout(rect, dpi, 24 * dpi as i32 / 96);
+            let layout = download_vertical_layout(rect, dpi, 24 * dpi as i32 / 96, true);
             let button_height = 30 * dpi as i32 / 96;
             assert!(layout.actions_y + button_height <= rect.y + rect.height);
             assert!(layout.field_y <= layout.actions_y);
@@ -833,13 +921,16 @@ mod tests {
             width: 900,
             height: 620,
         };
-        let single = download_vertical_layout(rect, 96, 22);
-        let wrapped = download_vertical_layout(rect, 96, 66);
+        let single = download_vertical_layout(rect, 96, 22, true);
+        let wrapped = download_vertical_layout(rect, 96, 66, true);
         assert_eq!(single.field_y, wrapped.field_y);
         assert_eq!(single.actions_y, wrapped.actions_y);
         assert!(wrapped.list_y > single.list_y);
         assert_eq!(wrapped.list_height, single.list_height - 44);
         assert!(wrapped.status_y + wrapped.status_height <= wrapped.list_y);
+
+        let software = download_vertical_layout(rect, 96, 22, false);
+        assert!(software.list_height > single.list_height);
     }
 
     #[test]
@@ -855,8 +946,8 @@ mod tests {
         }
 
         let widths = download_column_widths(DownloadTab::Software, 960, 96);
-        assert!(widths.name > widths.size);
-        assert_eq!(widths.resource_type, 0);
+        assert!(widths.name > widths.resource_type);
+        assert!(widths.resource_type > 0);
         assert!(widths.size > 0);
     }
 
