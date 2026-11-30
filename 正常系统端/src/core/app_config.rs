@@ -1,3 +1,4 @@
+//! 本文件核心作用：管理 config.json 应用配置与用户偏好设置。
 //! 应用配置模块
 //! 管理 config.json 配置文件，用于存储用户偏好设置
 
@@ -408,18 +409,14 @@ impl AppConfig {
     }
 
     pub fn automatic_feedback_enabled(&self) -> bool {
-        lr_core::branding::feature::AUTOMATIC_FEEDBACK && self.automatic_feedback_mode != "disabled"
+        false
     }
 
     pub fn pe_network_enabled(&self) -> bool {
         self.pe_network_enabled
     }
-    pub fn set_automatic_feedback_enabled(&mut self, enabled: bool) {
-        self.automatic_feedback_mode = if enabled {
-            default_automatic_feedback_mode()
-        } else {
-            "disabled".to_string()
-        };
+    pub fn set_automatic_feedback_enabled(&mut self, _enabled: bool) {
+        self.automatic_feedback_mode = "disabled".to_string();
     }
 
     pub fn set_log_enabled(&mut self, enabled: bool) {

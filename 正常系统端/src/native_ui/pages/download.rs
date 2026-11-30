@@ -1,4 +1,4 @@
-//! 本文件核心作用：原生在线下载与常用软件页面控件（含“管理我的软件”配置入口）。
+//! 本文件核心作用：原生在线下载页面控件（自定义镜像、原版系统镜像与自定义常用软件三标签布局）。
 //! Native online-resource page controls.
 //!
 //! This module only turns Win32 notifications into user intents.  Fetching the
@@ -26,6 +26,7 @@ use crate::native_ui::theme::{
     apply_control_theme, apply_list_view_theme, NativeControlKind, Palette,
 };
 
+pub const ID_TAB_CUSTOM_SYSTEM: u16 = 5_002;
 pub const ID_TAB_SYSTEM: u16 = 5_000;
 pub const ID_TAB_SOFTWARE: u16 = 5_001;
 pub const ID_RESOURCE_LIST: u16 = 5_003;
@@ -35,12 +36,12 @@ pub const ID_REFRESH: u16 = 5_006;
 pub const ID_DOWNLOAD: u16 = 5_007;
 pub const ID_INSTALL: u16 = 5_008;
 pub const ID_SOFTWARE_CATEGORIES: u16 = 5_009;
-pub const ID_MANAGE_SOFTWARE: u16 = 5_010;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DownloadTab {
     #[default]
-    SystemImage,
+    CustomSystemImage,
+    OfficialSystemImage,
     Software,
 }
 
@@ -114,12 +115,12 @@ pub enum DownloadIntent {
     SelectTab(DownloadTab),
     BrowseSaveFolder,
     RefreshCatalogue,
-    ManageSoftware,
     DownloadSelected,
     InstallSelected,
 }
 
 pub struct DownloadLabels<'a> {
+    pub custom_system_tab: &'a str,
     pub system_tab: &'a str,
     pub software_tab: &'a str,
     pub status_ready: &'a str,
@@ -129,7 +130,6 @@ pub struct DownloadLabels<'a> {
     pub save_path: &'a str,
     pub browse: &'a str,
     pub refresh: &'a str,
-    pub manage_software: &'a str,
     pub download: &'a str,
     pub install: &'a str,
 }
@@ -167,14 +167,14 @@ fn download_column_widths(tab: DownloadTab, list_width: i32, dpi: u32) -> Downlo
     // available width, especially after translation or at low resolutions.
     let usable_width = (list_width - s(20)).max(0);
     let desired_trailing_width = match tab {
-        DownloadTab::SystemImage => s(112),
+        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => s(112),
         DownloadTab::Software => s(132),
     };
     let trailing_width = desired_trailing_width.min(usable_width * 2 / 5);
     let name_width = (usable_width - trailing_width).max(0);
 
     match tab {
-        DownloadTab::SystemImage => DownloadColumnWidths {
+        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => DownloadColumnWidths {
             name: name_width,
             resource_type: trailing_width,
             size: 0,
@@ -217,7 +217,7 @@ fn download_vertical_layout(
 }
 
 pub struct DownloadPage {
-    pub tabs: [HWND; 2],
+    pub tabs: [HWND; 3],
     pub status: HWND,
     pub software_categories: HWND,
     pub resources: HWND,
@@ -225,7 +225,6 @@ pub struct DownloadPage {
     pub save_path: HWND,
     pub browse: HWND,
     pub refresh: HWND,
-    pub manage_software: HWND,
     pub download: HWND,
     pub install: HWND,
     selected_tab: DownloadTab,
@@ -244,6 +243,13 @@ impl DownloadPage {
         labels: &DownloadLabels<'_>,
     ) -> windows::core::Result<Self> {
         let tabs = [
+            child(
+                parent,
+                w!("BUTTON"),
+                labels.custom_system_tab,
+                BS_OWNERDRAW | WS_TABSTOP.0 as i32,
+                ID_TAB_CUSTOM_SYSTEM,
+            )?,
             child(
                 parent,
                 w!("BUTTON"),
@@ -317,13 +323,6 @@ impl DownloadPage {
             BS_OWNERDRAW | WS_TABSTOP.0 as i32,
             ID_REFRESH,
         )?;
-        let manage_software = child(
-            parent,
-            w!("BUTTON"),
-            labels.manage_software,
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_MANAGE_SOFTWARE,
-        )?;
         let download = child(
             parent,
             w!("BUTTON"),
@@ -348,10 +347,9 @@ impl DownloadPage {
             save_path,
             browse,
             refresh,
-            manage_software,
             download,
             install,
-            selected_tab: DownloadTab::SystemImage,
+            selected_tab: DownloadTab::CustomSystemImage,
             list_width: Cell::new(0),
             dpi: Cell::new(96),
             font: Cell::new(font),
@@ -383,18 +381,17 @@ impl DownloadPage {
     }
 
     pub unsafe fn relocalize(&self, labels: &DownloadLabels<'_>) {
-        for (control, label) in self
-            .tabs
-            .into_iter()
-            .zip([labels.system_tab, labels.software_tab])
-        {
+        for (control, label) in self.tabs.into_iter().zip([
+            labels.custom_system_tab,
+            labels.system_tab,
+            labels.software_tab,
+        ]) {
             set_text(control, label);
         }
         self.set_status(labels.status_ready);
         set_text(self.save_path_label, labels.save_path);
         set_text(self.browse, labels.browse);
         set_text(self.refresh, labels.refresh);
-        set_text(self.manage_software, labels.manage_software);
         set_text(self.download, labels.download);
         set_text(self.install, labels.install);
         update_columns(self.resources, labels);
@@ -459,11 +456,11 @@ impl DownloadPage {
     /// Returns an intent only; the caller owns all network and task state changes.
     pub fn command_intent(command_id: u16) -> Option<DownloadIntent> {
         match command_id {
-            ID_TAB_SYSTEM => Some(DownloadIntent::SelectTab(DownloadTab::SystemImage)),
+            ID_TAB_CUSTOM_SYSTEM => Some(DownloadIntent::SelectTab(DownloadTab::CustomSystemImage)),
+            ID_TAB_SYSTEM => Some(DownloadIntent::SelectTab(DownloadTab::OfficialSystemImage)),
             ID_TAB_SOFTWARE => Some(DownloadIntent::SelectTab(DownloadTab::Software)),
             ID_BROWSE => Some(DownloadIntent::BrowseSaveFolder),
             ID_REFRESH => Some(DownloadIntent::RefreshCatalogue),
-            ID_MANAGE_SOFTWARE => Some(DownloadIntent::ManageSoftware),
             ID_DOWNLOAD => Some(DownloadIntent::DownloadSelected),
             ID_INSTALL => Some(DownloadIntent::InstallSelected),
             _ => None,
@@ -475,7 +472,7 @@ impl DownloadPage {
         let width = rect.width.max(0);
         let height = rect.height.max(0);
         let gap = s(8);
-        let tab_width = ((width - gap) / 2).max(0);
+        let tab_width = ((width - gap * 2) / 3).max(0);
         let button_height = s(30).min(height);
         for (index, tab) in self.tabs.iter().copied().enumerate() {
             let _ = MoveWindow(
@@ -602,23 +599,12 @@ impl DownloadPage {
             false,
         );
 
-        let action_width = s(96).min((width - gap * 3) / 4).max(0);
-        let manage_width =
-            crate::native_ui::layout::fitted_button_width(self.manage_software, dpi, s(132))
-                .min((width - action_width * 3 - gap * 3).max(action_width));
+        let action_width = s(96).min((width - gap * 2) / 3).max(0);
         let _ = MoveWindow(
             self.refresh,
             rect.x,
             vertical.actions_y,
             action_width,
-            button_height,
-            false,
-        );
-        let _ = MoveWindow(
-            self.manage_software,
-            rect.x + action_width + gap,
-            vertical.actions_y,
-            manage_width,
             button_height,
             false,
         );
@@ -662,7 +648,6 @@ impl DownloadPage {
         for control in self.tabs.iter().copied().chain([
             self.browse,
             self.refresh,
-            self.manage_software,
             self.download,
             self.install,
         ]) {
@@ -698,7 +683,6 @@ impl DownloadPage {
             self.save_path,
             self.browse,
             self.refresh,
-            self.manage_software,
             self.download,
             self.install,
         ])
@@ -789,6 +773,14 @@ mod tests {
     #[test]
     fn commands_are_mapped_without_starting_work() {
         assert_eq!(
+            DownloadPage::command_intent(ID_TAB_CUSTOM_SYSTEM),
+            Some(DownloadIntent::SelectTab(DownloadTab::CustomSystemImage))
+        );
+        assert_eq!(
+            DownloadPage::command_intent(ID_TAB_SYSTEM),
+            Some(DownloadIntent::SelectTab(DownloadTab::OfficialSystemImage))
+        );
+        assert_eq!(
             DownloadPage::command_intent(ID_TAB_SOFTWARE),
             Some(DownloadIntent::SelectTab(DownloadTab::Software))
         );
@@ -852,10 +844,15 @@ mod tests {
 
     #[test]
     fn catalogue_columns_hide_fields_that_have_no_meaning_for_the_active_tab() {
-        let system = download_column_widths(DownloadTab::SystemImage, 960, 96);
-        assert!(system.name > system.resource_type);
-        assert!(system.resource_type > 0);
-        assert_eq!(system.size, 0);
+        for tab in [
+            DownloadTab::CustomSystemImage,
+            DownloadTab::OfficialSystemImage,
+        ] {
+            let system = download_column_widths(tab, 960, 96);
+            assert!(system.name > system.resource_type);
+            assert!(system.resource_type > 0);
+            assert_eq!(system.size, 0);
+        }
 
         let widths = download_column_widths(DownloadTab::Software, 960, 96);
         assert!(widths.name > widths.size);
@@ -865,7 +862,11 @@ mod tests {
 
     #[test]
     fn catalogue_columns_stay_non_negative_at_narrow_high_dpi_sizes() {
-        for tab in [DownloadTab::SystemImage, DownloadTab::Software] {
+        for tab in [
+            DownloadTab::CustomSystemImage,
+            DownloadTab::OfficialSystemImage,
+            DownloadTab::Software,
+        ] {
             let widths = download_column_widths(tab, 48, 192);
             assert!(widths.name >= 0);
             assert!(widths.resource_type >= 0);

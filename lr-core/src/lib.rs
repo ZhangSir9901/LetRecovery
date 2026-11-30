@@ -7,6 +7,7 @@
 //! 后续计划收纳：镜像元数据类型 + XML 解析、wimlib FFI 封装等
 //! （见仓库 TESTING.md）。
 
+pub mod admin_vault;
 pub mod apply_capacity;
 pub mod backup_atomic_publish;
 pub mod backup_handoff;

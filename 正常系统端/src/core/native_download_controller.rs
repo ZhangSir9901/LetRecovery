@@ -14,10 +14,12 @@ use lr_core::download_integrity::{
 };
 use lr_core::software_install::SelectedSoftwarePackage;
 
+use crate::core::local_software_catalog::CustomSystemImageEntry;
 use crate::download::config::{ConfigManager, OnlineSoftware, OnlineSystem, SoftwareCategory};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResourceCategory {
+    CustomSystemImage,
     #[default]
     SystemImage,
     Software,
@@ -164,9 +166,11 @@ pub struct NativeDownloadController {
     /// locally constructed catalogues remain HTTPS-only by default.
     trusted_remote_legacy_http: bool,
     category: ResourceCategory,
+    selected_custom_system: Option<usize>,
     selected_system: Option<usize>,
     selected_software: Option<usize>,
     selected_software_category: usize,
+    custom_systems: Vec<CustomSystemImageEntry>,
     systems: Vec<OnlineSystem>,
     remote_software_categories: Vec<SoftwareCategory>,
     custom_software_categories: Vec<SoftwareCategory>,
@@ -181,9 +185,11 @@ impl Default for NativeDownloadController {
             state: CatalogueState::default(),
             trusted_remote_legacy_http: false,
             category: ResourceCategory::default(),
+            selected_custom_system: None,
             selected_system: None,
             selected_software: None,
             selected_software_category: 0,
+            custom_systems: Vec::new(),
             systems: Vec::new(),
             remote_software_categories: Vec::new(),
             custom_software_categories: Vec::new(),
@@ -209,6 +215,19 @@ impl NativeDownloadController {
 
     pub fn fail_refresh(&mut self, message: impl Into<String>) {
         self.state = CatalogueState::Failed(message.into());
+    }
+
+    /// Replaces user-configured custom systems & software categories, completely excluding upstream author software.
+    pub fn set_custom_master_catalog(
+        &mut self,
+        custom_systems: Vec<CustomSystemImageEntry>,
+        categories: Vec<SoftwareCategory>,
+    ) {
+        self.custom_systems = custom_systems;
+        self.custom_software_categories = categories;
+        self.include_official_software = false;
+        self.rebuild_combined_software_categories();
+        self.clamp_selections();
     }
 
     /// Replaces user-configured and locally scanned software categories without touching remote systems/PE lists.
@@ -337,6 +356,7 @@ impl NativeDownloadController {
 
     pub fn selected_index(&self) -> Option<usize> {
         match self.category {
+            ResourceCategory::CustomSystemImage => self.selected_custom_system,
             ResourceCategory::SystemImage => self.selected_system,
             ResourceCategory::Software => self.selected_software,
         }
@@ -362,6 +382,23 @@ impl NativeDownloadController {
 
     pub fn rows(&self) -> Vec<ResourceRow> {
         match self.category {
+            ResourceCategory::CustomSystemImage => self
+                .custom_systems
+                .iter()
+                .map(|system| ResourceRow {
+                    name: system.display_name.clone(),
+                    resource_type: if system.os_tag.trim().is_empty() {
+                        if system.is_win11() {
+                            "Win11".into()
+                        } else {
+                            "Win10".into()
+                        }
+                    } else {
+                        system.os_tag.clone()
+                    },
+                    size: String::new(),
+                })
+                .collect(),
             ResourceCategory::SystemImage => self
                 .systems
                 .iter()
@@ -396,8 +433,9 @@ impl NativeDownloadController {
         allow_insecure_http: bool,
         download_threads: u8,
     ) -> Result<DownloadPlan, DownloadPlanError> {
-        let can_plan_custom_offline = self.category == ResourceCategory::Software
-            && !self.custom_software_categories.is_empty();
+        let can_plan_custom_offline = self.category == ResourceCategory::CustomSystemImage
+            || (self.category == ResourceCategory::Software
+                && !self.custom_software_categories.is_empty());
         if self.state != CatalogueState::Ready && !can_plan_custom_offline {
             return Err(DownloadPlanError::CatalogueUnavailable);
         }
@@ -413,6 +451,34 @@ impl NativeDownloadController {
         let mut extraction_code = None;
         let mut is_local_custom = false;
         let (url, filename, completion_kind, sha256, md5) = match self.category {
+            ResourceCategory::CustomSystemImage => {
+                let system = self
+                    .custom_systems
+                    .get(index)
+                    .ok_or(DownloadPlanError::SelectionOutOfRange)?;
+                let validated = validate_download_url(&system.download_url, allow_insecure_http)
+                    .map_err(DownloadPlanError::InvalidUrl)?;
+                let filename = if !system.filename.trim().is_empty() {
+                    validate_download_filename(system.filename.trim())
+                        .map_err(DownloadPlanError::InvalidFilename)?;
+                    system.filename.trim().to_string()
+                } else if lr_core::lanzou_parser::is_lanzou_url(validated.as_str()) {
+                    "custom_system.iso".to_string()
+                } else {
+                    filename_from_url(validated.as_str(), "custom_system.iso")?
+                };
+                extraction_code = (!system.extraction_code.trim().is_empty())
+                    .then(|| system.extraction_code.trim().to_string());
+                let sha256 =
+                    (!system.sha256.trim().is_empty()).then(|| system.sha256.trim().to_string());
+                (
+                    validated.into_string(),
+                    filename,
+                    CompletionKind::SystemImage,
+                    sha256,
+                    None,
+                )
+            }
             ResourceCategory::SystemImage => {
                 if self.state != CatalogueState::Ready {
                     return Err(DownloadPlanError::CatalogueUnavailable);
@@ -552,12 +618,19 @@ impl NativeDownloadController {
 
     fn active_selection_mut(&mut self) -> &mut Option<usize> {
         match self.category {
+            ResourceCategory::CustomSystemImage => &mut self.selected_custom_system,
             ResourceCategory::SystemImage => &mut self.selected_system,
             ResourceCategory::Software => &mut self.selected_software,
         }
     }
 
     fn clamp_selections(&mut self) {
+        if self
+            .selected_custom_system
+            .is_some_and(|i| i >= self.custom_systems.len())
+        {
+            self.selected_custom_system = None;
+        }
         if self
             .selected_system
             .is_some_and(|i| i >= self.systems.len())
@@ -933,5 +1006,56 @@ mod tests {
         controller.apply_intent(ControllerIntent::SelectResource(8));
         controller.replace_catalogue(&config());
         assert_eq!(controller.selected_index(), None);
+    }
+
+    #[test]
+    fn master_catalog_exposes_custom_systems_offline_and_excludes_official_software() {
+        let mut controller = NativeDownloadController::default();
+        controller.replace_catalogue(&config());
+        controller.set_custom_master_catalog(
+            vec![CustomSystemImageEntry {
+                id: "custom-1".into(),
+                display_name: "Win11 定制版".into(),
+                os_tag: "Win11".into(),
+                download_url: "https://example.lanzouo.com/iCustomSys1".into(),
+                extraction_code: "6789".into(),
+                filename: "Win11_Custom.iso".into(),
+                sha256: String::new(),
+                description: String::new(),
+                enabled: true,
+            }],
+            vec![SoftwareCategory {
+                id: "cat_browser".into(),
+                name: "网页浏览器".into(),
+                description: String::new(),
+                items: Vec::new(),
+            }],
+        );
+
+        assert!(controller.preinstall_software_categories().is_empty());
+        controller.apply_intent(ControllerIntent::SelectCategory(ResourceCategory::Software));
+        assert_eq!(controller.software_category_names(), vec!["网页浏览器"]);
+        assert!(controller.rows().is_empty());
+
+        controller.apply_intent(ControllerIntent::SelectCategory(
+            ResourceCategory::CustomSystemImage,
+        ));
+        assert_eq!(controller.rows().len(), 1);
+        controller.apply_intent(ControllerIntent::SelectResource(0));
+        let plan = controller
+            .plan_selected(
+                DownloadAction::InstallAfterDownload,
+                r"D:\Downloads",
+                SoftwareArchitecture::X64,
+                false,
+                16,
+            )
+            .unwrap();
+        assert_eq!(plan.extraction_code.as_deref(), Some("6789"));
+        assert_eq!(plan.filename, "Win11_Custom.iso");
+        assert!(matches!(
+            plan.completion,
+            DownloadCompletion::OpenSystemImage(_)
+        ));
     }
 }

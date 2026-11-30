@@ -1,3 +1,4 @@
+//! 本文件核心作用：PE端应用主流程，负责目标盘安装部署、镜像备份、驱动与首登配置暂存。
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -3023,12 +3024,6 @@ pub(crate) fn generate_unattend_xml(
         log::warn!(
             "[UNATTEND] 首次登录账户辅助程序暂存失败，仅跳过 defaultuser0 清理，安装继续: {error:#}"
         );
-    }
-    if let Some(ticket) = config.install_report.as_ref() {
-        match lr_core::first_logon::stage_install_report(target_partition, ticket) {
-            Ok(_) => log::info!("[INSTALL STATS] 已暂存新系统首次登录后的成功上报"),
-            Err(error) => log::warn!("[INSTALL STATS] 暂存成功上报失败（不影响安装）: {error:#}"),
-        }
     }
 
     let builtin = lr_core::unattend_account::render_builtin_administrator_unattend(

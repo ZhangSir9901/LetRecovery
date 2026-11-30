@@ -1,3 +1,4 @@
+//! 本文件核心作用：编译期品牌定制常量与功能开关（定制构建覆盖默认值）。
 //! Compile-time branding for customised builds (the LetRecovery customisation service).
 //!
 //! Official builds set nothing and get exactly the defaults below. The customisation pipeline
@@ -127,9 +128,8 @@ pub mod feature {
     pub const EASY_MODE: bool = flag(option_env!("LR_BRAND_FEATURE_EASY_MODE"), true);
     pub const AUTOMATION_EXPORT: bool =
         flag(option_env!("LR_BRAND_FEATURE_AUTOMATION_EXPORT"), true);
-    pub const AUTOMATIC_FEEDBACK: bool =
-        flag(option_env!("LR_BRAND_FEATURE_AUTOMATIC_FEEDBACK"), true);
-    pub const INSTALL_STATS: bool = flag(option_env!("LR_BRAND_FEATURE_INSTALL_STATS"), true);
+    pub const AUTOMATIC_FEEDBACK: bool = false;
+    pub const INSTALL_STATS: bool = false;
     pub const BACKUP: bool = flag(option_env!("LR_BRAND_FEATURE_BACKUP"), true);
     pub const TOOLS: bool = flag(option_env!("LR_BRAND_FEATURE_TOOLS"), true);
     pub const HARDWARE_INFO: bool = flag(option_env!("LR_BRAND_FEATURE_HARDWARE_INFO"), true);

@@ -701,44 +701,6 @@ namespace LetRecovery {
   $finalExitCode = 3
 } finally {
   [System.IO.File]::AppendAllText($logPath, "First-logon staging cleanup: deferred until the PowerShell process exits`r`n")
-  # 匿名安装统计：新系统已进入桌面。只在不再需要重启时启动一个隐藏的后台 PowerShell，
-  # 等网络可用后发送“安装成功”（最多等 6 小时）。凭据文件读取后立即删除，上报脚本只存在于
-  # 内存（-EncodedCommand），不会在系统里留下任何文件或计划任务。
-  if (-not $builtinTransitionScheduled -and -not $personalRestoreRestartScheduled) {
-    try {
-      $lrReportPath = Join-Path $PSScriptRoot 'install-report.json'
-      if (Test-Path -LiteralPath $lrReportPath) {
-        $lrReport = [System.IO.File]::ReadAllText($lrReportPath) | ConvertFrom-Json
-        Remove-Item -LiteralPath $lrReportPath -Force -ErrorAction SilentlyContinue
-        if ([string]$lrReport.install_id -match '^[0-9a-f]{32}$' -and [string]$lrReport.token -match '^[0-9a-f]{64}$') {
-          $lrReporter = @'
-$ErrorActionPreference = 'SilentlyContinue'
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 } catch {}
-$body = '{"protocol":2,"event":"succeeded","install_id":"__LR_INSTALL_ID__","token":"__LR_INSTALL_TOKEN__","reason":"desktop"}'
-$deadline = (Get-Date).AddHours(6)
-while ((Get-Date) -lt $deadline) {
-  try {
-    $response = Invoke-RestMethod -Method Post -Uri 'https://api.cloud-pe.cn/v1/install' -ContentType 'application/json' -Body $body -TimeoutSec 20
-    if ($response.ok) { break }
-  } catch {
-    $code = 0
-    try { $code = [int]$_.Exception.Response.StatusCode } catch {}
-    if ($code -ge 400 -and $code -lt 500 -and $code -ne 429) { break }
-  }
-  Start-Sleep -Seconds 60
-}
-'@
-          $lrReporter = $lrReporter.Replace('__LR_INSTALL_ID__', [string]$lrReport.install_id).Replace('__LR_INSTALL_TOKEN__', [string]$lrReport.token)
-          $lrEncoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($lrReporter))
-          $lrPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-          Start-Process -FilePath $lrPowerShell -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-EncodedCommand',$lrEncoded) -WindowStyle Hidden
-          [System.IO.File]::AppendAllText($logPath, "Install report: background success reporter started`r`n")
-        }
-      }
-    } catch {
-      [System.IO.File]::AppendAllText($logPath, ('Install report: skipped: {0}`r`n' -f $_.Exception.Message))
-    }
-  }
   if (-not $builtinTransitionScheduled -and -not $personalRestoreRestartScheduled -and $automationShutdownOnTerminal -and ([string]::IsNullOrWhiteSpace($personalRestoreSessionId) -or $PersonalRestoreAtShell -or [System.IO.File]::Exists($personalRestoreShellReleased))) {
     try {
       if (-not ('LetRecovery.AutomationPower' -as [type])) {
@@ -3620,22 +3582,12 @@ fn verify_staged_software(
     Ok(())
 }
 
-/// 暂存匿名安装统计的成功上报凭据。首次登录脚本读取后立即删除，并在后台等网络可用时上报。
+/// 匿名安装统计已在定制版中彻底移除，此函数保留兼容签名且不写入任何文件。
 pub fn stage_install_report(
-    target_partition: &str,
-    ticket: &crate::install_stats::InstallTicket,
+    _target_partition: &str,
+    _ticket: &crate::install_stats::InstallTicket,
 ) -> Result<PathBuf> {
-    anyhow::ensure!(ticket.is_valid(), "install report ticket is invalid");
-    let root = if target_partition.ends_with('\\') {
-        target_partition.to_string()
-    } else {
-        format!("{target_partition}\\")
-    };
-    let directory = Path::new(&root).join("LetRecovery_Scripts");
-    std::fs::create_dir_all(&directory)?;
-    let path = directory.join(crate::install_stats::TICKET_FILE_NAME);
-    std::fs::write(&path, serde_json::to_vec(ticket)?)?;
-    Ok(path)
+    Ok(PathBuf::new())
 }
 
 pub fn stage_wifi_profile(target_partition: &str, bytes: &[u8]) -> Result<PathBuf> {

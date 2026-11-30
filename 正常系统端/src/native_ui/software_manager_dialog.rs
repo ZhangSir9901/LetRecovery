@@ -1,11 +1,9 @@
-//! 本文件核心作用：可视化自用软件库与软件源管理 Win32 弹窗（支持蓝奏云单链接/提取码/文件夹一键读取、直链混合配置与批量粘贴导入）。
+//! 本文件核心作用：管理员密码验证弹窗与三标签隐藏总控制台（软件分类与软件管理、自定义系统镜像管理、默认安装目录与管理员密码设置）。
 
 use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver};
 
-use lr_core::custom_software_deploy::{
-    CustomDeployKind, InstallDrivePreference, SoftwareInstallLocationConfig,
-};
+use lr_core::custom_software_deploy::{CustomDeployKind, InstallDrivePreference};
 use lr_core::download_integrity::validate_download_url;
 use lr_core::lanzou_parser::{
     is_lanzou_folder_url, is_lanzou_url, parse_batch_share_entries, parse_pasted_share_entry,
@@ -18,70 +16,265 @@ use windows::Win32::UI::Controls::{
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetWindowTextW,
-    ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_OWNERDRAW,
-    CBS_DROPDOWNLIST, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, SW_HIDE,
-    SW_SHOW, SW_SHOWNORMAL, WS_BORDER, WS_GROUP, WS_TABSTOP, WS_VSCROLL,
+    ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
+    BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_WANTRETURN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WS_BORDER, WS_GROUP, WS_TABSTOP,
+    WS_VSCROLL,
 };
 
 use super::controls::{child, wide};
 use super::dialog::{DialogButtons, DialogResult, DialogShell, DialogSpec};
 use super::layout::LayoutMetrics;
-use super::theme::{apply_control_theme, apply_list_view_theme, NativeControlKind};
+use super::theme::{apply_control_theme, apply_list_view_theme, NativeControlKind, Palette};
 use super::GetDpiForWindow;
 use crate::core::local_software_catalog::{
-    ensure_executable_custom_apps_dirs, UserSoftwareEntry, UserSoftwareSourcesConfig,
+    ensure_executable_custom_apps_dirs, update_master_catalog_password, CustomMasterCatalog,
+    CustomSystemImageEntry, ManagedSoftwareCategory, UserSoftwareEntry,
 };
 
-const ID_SWM_LIST: u16 = 65_100;
-const ID_SWM_NEW: u16 = 65_101;
-const ID_SWM_DELETE: u16 = 65_102;
-const ID_SWM_TOGGLE_BATCH: u16 = 65_103;
-const ID_SWM_OPEN_LOCAL_DIR: u16 = 65_104;
-const ID_SWM_NAME_EDIT: u16 = 65_105;
-const ID_SWM_CATEGORY_EDIT: u16 = 65_106;
-const ID_SWM_URL_EDIT: u16 = 65_107;
-const ID_SWM_TEST_LINK: u16 = 65_108;
-const ID_SWM_CODE_EDIT: u16 = 65_109;
-const ID_SWM_STRATEGY_COMBO: u16 = 65_110;
-const ID_SWM_SILENT_ARGS_EDIT: u16 = 65_111;
-const ID_SWM_DESKTOP_CHK: u16 = 65_112;
-const ID_SWM_START_MENU_CHK: u16 = 65_113;
-const ID_SWM_SAVE_ITEM: u16 = 65_114;
-const ID_SWM_BATCH_FOLDER_URL: u16 = 65_115;
-const ID_SWM_BATCH_FOLDER_CODE: u16 = 65_116;
-const ID_SWM_FETCH_FOLDER: u16 = 65_117;
-const ID_SWM_BATCH_TEXT: u16 = 65_118;
-const ID_SWM_CONFIRM_BATCH: u16 = 65_119;
-const ID_SWM_CANCEL_BATCH: u16 = 65_120;
-const ID_SWM_INCLUDE_OFFICIAL: u16 = 65_121;
-const ID_SWM_LOC_D: u16 = 65_122;
-const ID_SWM_LOC_C: u16 = 65_123;
-const ID_SWM_LOC_CUSTOM: u16 = 65_124;
-const ID_SWM_LOC_EDIT: u16 = 65_125;
-const ID_SWM_LOC_BROWSE: u16 = 65_126;
+const ES_PASSWORD_STYLE: i32 = 0x0020;
 
 const CB_ADDSTRING: u32 = 0x0143;
-const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CB_SETCURSEL: u32 = 0x014E;
 const LVM_SETITEMSTATE: u32 = 0x102B;
 const LVM_GETNEXTITEM: u32 = 0x100C;
 const LVNI_SELECTED: isize = 0x0002;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// 管理员密码弹窗控件 ID
+const ID_AUTH_PROMPT: u16 = 65_089;
+const ID_AUTH_PASSWORD_EDIT: u16 = 65_090;
+
+// 三标签主控制台顶部标签 ID
+const ID_MGR_TAB_SW: u16 = 65_100;
+const ID_MGR_TAB_SYS: u16 = 65_101;
+const ID_MGR_TAB_SETTINGS: u16 = 65_102;
+
+// Tab 1: 软件分类与软件管理
+const ID_CAT_LIST: u16 = 65_110;
+const ID_CAT_NAME_EDIT: u16 = 65_111;
+const ID_CAT_ADD: u16 = 65_112;
+const ID_CAT_RENAME: u16 = 65_113;
+const ID_CAT_DELETE: u16 = 65_114;
+const ID_CAT_UP: u16 = 65_115;
+const ID_CAT_DOWN: u16 = 65_116;
+
+const ID_SW_SEARCH_EDIT: u16 = 65_120;
+const ID_SW_LIST: u16 = 65_121;
+const ID_SW_NEW: u16 = 65_122;
+const ID_SW_DELETE: u16 = 65_123;
+const ID_SW_UP: u16 = 65_124;
+const ID_SW_DOWN: u16 = 65_125;
+const ID_SW_TOGGLE_BATCH: u16 = 65_126;
+
+const ID_SW_NAME_EDIT: u16 = 65_130;
+const ID_SW_CAT_COMBO: u16 = 65_131;
+const ID_SW_URL_EDIT: u16 = 65_132;
+const ID_SW_TEST_LINK: u16 = 65_133;
+const ID_SW_CODE_EDIT: u16 = 65_134;
+const ID_SW_FILENAME_EDIT: u16 = 65_135;
+const ID_SW_STRATEGY_COMBO: u16 = 65_136;
+const ID_SW_SILENT_ARGS_EDIT: u16 = 65_137;
+const ID_SW_DESKTOP_CHK: u16 = 65_138;
+const ID_SW_START_MENU_CHK: u16 = 65_139;
+const ID_SW_SAVE_ITEM: u16 = 65_140;
+
+const ID_SW_BATCH_FOLDER_URL: u16 = 65_141;
+const ID_SW_BATCH_FOLDER_CODE: u16 = 65_142;
+const ID_SW_FETCH_FOLDER: u16 = 65_143;
+const ID_SW_BATCH_TEXT: u16 = 65_144;
+const ID_SW_CONFIRM_BATCH: u16 = 65_145;
+const ID_SW_CANCEL_BATCH: u16 = 65_146;
+
+// Tab 2: 自定义系统镜像管理
+const ID_SYS_SEARCH_EDIT: u16 = 65_150;
+const ID_SYS_LIST: u16 = 65_151;
+const ID_SYS_NEW: u16 = 65_152;
+const ID_SYS_DELETE: u16 = 65_153;
+const ID_SYS_UP: u16 = 65_154;
+const ID_SYS_DOWN: u16 = 65_155;
+const ID_SYS_NAME_EDIT: u16 = 65_156;
+const ID_SYS_TAG_EDIT: u16 = 65_157;
+const ID_SYS_URL_EDIT: u16 = 65_158;
+const ID_SYS_TEST_LINK: u16 = 65_159;
+const ID_SYS_CODE_EDIT: u16 = 65_160;
+const ID_SYS_FILENAME_EDIT: u16 = 65_161;
+const ID_SYS_SHA256_EDIT: u16 = 65_162;
+const ID_SYS_SAVE_ITEM: u16 = 65_163;
+
+// Tab 3: 默认安装目录与管理员密码
+const ID_SET_LOC_D: u16 = 65_170;
+const ID_SET_LOC_C: u16 = 65_171;
+const ID_SET_LOC_CUSTOM: u16 = 65_172;
+const ID_SET_LOC_EDIT: u16 = 65_173;
+const ID_SET_LOC_BROWSE: u16 = 65_174;
+const ID_SET_OPEN_LOCAL_DIR: u16 = 65_175;
+const ID_SET_OLD_PWD_EDIT: u16 = 65_176;
+const ID_SET_NEW_PWD_EDIT: u16 = 65_177;
+const ID_SET_CONFIRM_PWD_EDIT: u16 = 65_178;
+const ID_SET_CHANGE_PWD_BTN: u16 = 65_179;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminAuthIntent {
+    Authenticated,
+    Cancel,
+}
+
+pub struct NativeAdminAuthDialog {
+    pub shell: DialogShell,
+    expected_salt: String,
+    expected_sha256: String,
+    prompt_label: HWND,
+    password_edit: HWND,
+}
+
+impl NativeAdminAuthDialog {
+    pub unsafe fn create(
+        owner: HWND,
+        expected_salt: &str,
+        expected_sha256: &str,
+    ) -> windows::core::Result<Self> {
+        let mut shell = DialogShell::create(
+            owner,
+            DialogSpec {
+                window_title: crate::tr!("管理员身份验证"),
+                title: crate::tr!("管理员身份验证"),
+                description: crate::tr!(
+                    "请输入管理员密码以进入“自定义镜像与软件总控制台”（快捷键 Ctrl+Shift+M）。"
+                ),
+                width: 440,
+                height: 230,
+                buttons: DialogButtons {
+                    primary: crate::tr!("验证进入"),
+                    secondary: None,
+                    cancel: Some(crate::tr!("取消")),
+                },
+            },
+        )?;
+        shell.set_primary_closes(false);
+
+        let parent = shell.content();
+        let prompt_label = child(
+            parent,
+            w!("STATIC"),
+            &crate::tr!("管理员密码:"),
+            0,
+            ID_AUTH_PROMPT,
+        )?;
+        let password_edit = child(
+            parent,
+            w!("EDIT"),
+            "",
+            ES_PASSWORD_STYLE | ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
+            ID_AUTH_PASSWORD_EDIT,
+        )?;
+
+        let dialog = Self {
+            shell,
+            expected_salt: expected_salt.to_string(),
+            expected_sha256: expected_sha256.to_string(),
+            prompt_label,
+            password_edit,
+        };
+        apply_control_theme(
+            dialog.password_edit,
+            Palette::system(),
+            NativeControlKind::Field,
+        );
+        dialog.layout();
+        Ok(dialog)
+    }
+
+    pub unsafe fn show_modeless(&mut self) {
+        self.layout();
+        self.shell.show_modeless();
+        let _ = SetFocus(self.password_edit);
+    }
+
+    pub unsafe fn layout(&self) {
+        let dpi = GetDpiForWindow(self.shell.hwnd()).max(96);
+        let m = LayoutMetrics::for_dpi(dpi);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(self.shell.content(), &mut rect);
+        let width = rect.right.max(0);
+        let label_w = scale(96, dpi);
+        let field_h = m.field_height.max(scale(28, dpi));
+        let top_y = scale(12, dpi);
+
+        let _ = MoveWindow(
+            self.prompt_label,
+            0,
+            top_y + scale(4, dpi),
+            label_w,
+            field_h,
+            true,
+        );
+        let _ = MoveWindow(
+            self.password_edit,
+            label_w + scale(8, dpi),
+            top_y,
+            (width - label_w - scale(8, dpi)).max(120),
+            field_h,
+            true,
+        );
+    }
+
+    pub unsafe fn take_intent(&mut self) -> Option<AdminAuthIntent> {
+        match self.shell.take_result()? {
+            DialogResult::Primary => {
+                let candidate = read_window_text(self.password_edit);
+                if lr_core::admin_vault::verify_salted_password(
+                    &self.expected_salt,
+                    &self.expected_sha256,
+                    &candidate,
+                ) {
+                    set_window_text(self.password_edit, "");
+                    self.shell.hide_modeless();
+                    Some(AdminAuthIntent::Authenticated)
+                } else {
+                    set_window_text(self.password_edit, "");
+                    self.shell.relocalize(
+                        &crate::tr!("管理员身份验证"),
+                        &crate::tr!("管理员身份验证"),
+                        &crate::tr!("管理员密码错误，请重新输入。"),
+                        &crate::tr!("验证进入"),
+                    );
+                    let _ = SetFocus(self.password_edit);
+                    None
+                }
+            }
+            DialogResult::Secondary | DialogResult::Cancel => Some(AdminAuthIntent::Cancel),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleTab {
+    SoftwareCatalog,
+    CustomSystems,
+    SettingsAndPassword,
+}
+
+#[derive(Clone, Debug)]
 pub enum SoftwareManagerIntent {
-    Apply {
-        sources: UserSoftwareSourcesConfig,
-        location: SoftwareInstallLocationConfig,
-    },
+    Apply { catalog: CustomMasterCatalog },
     Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncTarget {
+    SoftwareLink,
+    SystemLink,
 }
 
 enum SwmAsyncResult {
     TestLink {
+        target: AsyncTarget,
         ok: bool,
         message: String,
         resolved_name: Option<String>,
@@ -95,479 +288,1495 @@ enum SwmAsyncResult {
 
 pub struct NativeSoftwareManagerDialog {
     pub shell: DialogShell,
-    items: Vec<UserSoftwareEntry>,
-    selected_index: Option<usize>,
+    catalog: CustomMasterCatalog,
+    active_tab: ConsoleTab,
+    selected_cat: usize,
+    selected_sw: Option<usize>,
+    visible_sw_indices: Vec<usize>,
+    selected_sys: Option<usize>,
+    visible_sys_indices: Vec<usize>,
     batch_mode: bool,
     async_rx: Option<Receiver<SwmAsyncResult>>,
     list_update_guard: Cell<bool>,
 
-    list: HWND,
-    btn_new: HWND,
-    btn_delete: HWND,
-    btn_toggle_batch: HWND,
-    btn_open_local: HWND,
+    // 顶部三标签按钮
+    tab_sw: HWND,
+    tab_sys: HWND,
+    tab_settings: HWND,
 
-    // Single editor controls
-    lbl_name: HWND,
-    name_edit: HWND,
-    lbl_category: HWND,
-    category_edit: HWND,
-    lbl_url: HWND,
-    url_edit: HWND,
-    btn_test_link: HWND,
-    lbl_code: HWND,
-    code_edit: HWND,
-    lbl_strategy: HWND,
-    strategy_combo: HWND,
-    lbl_silent: HWND,
-    silent_args_edit: HWND,
-    desktop_chk: HWND,
-    start_menu_chk: HWND,
-    btn_save_item: HWND,
+    // Tab 1: 软件分类 + 搜索与软件列表
+    lbl_cat_title: HWND,
+    cat_list: HWND,
+    cat_name_edit: HWND,
+    btn_cat_add: HWND,
+    btn_cat_rename: HWND,
+    btn_cat_delete: HWND,
+    btn_cat_up: HWND,
+    btn_cat_down: HWND,
 
-    // Batch / Lanzou folder import controls
-    lbl_folder_url: HWND,
-    batch_folder_url_edit: HWND,
-    lbl_folder_code: HWND,
-    batch_folder_code_edit: HWND,
+    lbl_sw_search: HWND,
+    sw_search_edit: HWND,
+    sw_list: HWND,
+    btn_sw_new: HWND,
+    btn_sw_delete: HWND,
+    btn_sw_up: HWND,
+    btn_sw_down: HWND,
+    btn_sw_batch: HWND,
+
+    // Tab 1 右侧：单条软件编辑
+    lbl_sw_name: HWND,
+    sw_name_edit: HWND,
+    lbl_sw_cat: HWND,
+    sw_cat_combo: HWND,
+    lbl_sw_url: HWND,
+    sw_url_edit: HWND,
+    btn_sw_test_link: HWND,
+    lbl_sw_code: HWND,
+    sw_code_edit: HWND,
+    lbl_sw_filename: HWND,
+    sw_filename_edit: HWND,
+    lbl_sw_strategy: HWND,
+    sw_strategy_combo: HWND,
+    lbl_sw_silent: HWND,
+    sw_silent_edit: HWND,
+    sw_desktop_chk: HWND,
+    sw_start_menu_chk: HWND,
+    btn_sw_save_item: HWND,
+
+    // Tab 1 右侧：批量导入面板
+    lbl_batch_folder: HWND,
+    batch_folder_url: HWND,
+    lbl_batch_code: HWND,
+    batch_folder_code: HWND,
     btn_fetch_folder: HWND,
-    lbl_batch_text: HWND,
-    batch_text_edit: HWND,
+    lbl_batch_hint: HWND,
+    batch_text: HWND,
     btn_confirm_batch: HWND,
     btn_cancel_batch: HWND,
 
-    status_label: HWND,
+    // Tab 2: 自定义系统镜像管理
+    lbl_sys_search: HWND,
+    sys_search_edit: HWND,
+    sys_list: HWND,
+    btn_sys_new: HWND,
+    btn_sys_delete: HWND,
+    btn_sys_up: HWND,
+    btn_sys_down: HWND,
 
-    // Global bar
-    include_official_chk: HWND,
-    location_d: HWND,
-    location_c: HWND,
-    location_custom: HWND,
-    location_edit: HWND,
-    location_browse: HWND,
+    lbl_sys_name: HWND,
+    sys_name_edit: HWND,
+    lbl_sys_tag: HWND,
+    sys_tag_edit: HWND,
+    lbl_sys_url: HWND,
+    sys_url_edit: HWND,
+    btn_sys_test_link: HWND,
+    lbl_sys_code: HWND,
+    sys_code_edit: HWND,
+    lbl_sys_filename: HWND,
+    sys_filename_edit: HWND,
+    lbl_sys_sha256: HWND,
+    sys_sha256_edit: HWND,
+    btn_sys_save_item: HWND,
+
+    // Tab 3: 安装目录与密码修改
+    lbl_loc_title: HWND,
+    loc_d: HWND,
+    loc_c: HWND,
+    loc_custom: HWND,
+    loc_edit: HWND,
+    btn_loc_browse: HWND,
+    btn_open_local_dir: HWND,
+
+    lbl_pwd_title: HWND,
+    lbl_old_pwd: HWND,
+    old_pwd_edit: HWND,
+    lbl_new_pwd: HWND,
+    new_pwd_edit: HWND,
+    lbl_confirm_pwd: HWND,
+    confirm_pwd_edit: HWND,
+    btn_change_pwd: HWND,
 }
 
 impl NativeSoftwareManagerDialog {
     pub fn owns_command(command_id: u16) -> bool {
-        (ID_SWM_NEW..=ID_SWM_LOC_BROWSE).contains(&command_id)
+        (ID_MGR_TAB_SW..=ID_SET_CHANGE_PWD_BTN).contains(&command_id)
     }
 
     pub fn owns_list(&self, control: HWND) -> bool {
-        control == self.list
+        control == self.cat_list || control == self.sw_list || control == self.sys_list
     }
 
     pub unsafe fn create(
         owner: HWND,
-        initial_sources: &UserSoftwareSourcesConfig,
-        initial_location: &SoftwareInstallLocationConfig,
+        initial_catalog: &CustomMasterCatalog,
     ) -> windows::core::Result<Self> {
-        let shell = DialogShell::create(
+        let mut catalog = initial_catalog.clone();
+        catalog.normalize();
+        if catalog.software_categories.is_empty() {
+            catalog.software_categories.push(ManagedSoftwareCategory {
+                id: "cat_default".into(),
+                name: "常用软件".into(),
+                description: String::new(),
+                items: Vec::new(),
+            });
+        }
+
+        let mut shell = DialogShell::create(
             owner,
             DialogSpec {
-                window_title: crate::tr!("管理我的软件"),
-                title: crate::tr!("管理我的软件源（蓝奏云 / 直链 / 本地目录）"),
+                window_title: crate::tr!("自定义镜像与软件总控制台"),
+                title: crate::tr!("自定义镜像与软件总控制台"),
                 description: crate::tr!(
-                    "直接配置蓝奏云分享链接+提取码或普通直链，支持文件夹批量导入；下载后按安装包/压缩包/单文件自动安装。"
+                    "所有配置将加密保存至 bin\\custom_catalog.dat，支持软件分类编排、蓝奏云/直链源及自定义系统镜像。"
                 ),
-                width: 920,
+                width: 980,
                 height: 680,
                 buttons: DialogButtons {
-                    primary: crate::tr!("确定"),
+                    primary: crate::tr!("保存全部配置"),
                     secondary: None,
                     cancel: Some(crate::tr!("取消")),
                 },
             },
         )?;
+        shell.set_primary_closes(false);
+
         let p = shell.content();
-        let list = child(
-            p,
-            w!("SysListView32"),
-            "",
-            (LVS_REPORT
-                | LVS_SHOWSELALWAYS
-                | LVS_SINGLESEL
-                | WS_BORDER.0
-                | WS_VSCROLL.0
-                | WS_TABSTOP.0) as i32,
-            ID_SWM_LIST,
-        )?;
-        let _ = SendMessageW(
-            list,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            WPARAM(0),
-            LPARAM((LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT) as isize),
-        );
-        insert_list_columns(list);
+        let btn_style = BS_OWNERDRAW | WS_TABSTOP.0 as i32;
+        let edit_style = ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32;
+        let list_style = (LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL) as i32
+            | WS_BORDER.0 as i32
+            | WS_TABSTOP.0 as i32;
 
-        let btn_new = child(
+        // 顶部 3 个功能标签按钮
+        let tab_sw = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("+ 新增软件"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_NEW,
+            &crate::tr!("[当前] 软件分类与软件"),
+            btn_style,
+            ID_MGR_TAB_SW,
         )?;
-        let btn_delete = child(
+        let tab_sys = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("删除选中"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_DELETE,
+            &crate::tr!("自定义系统镜像"),
+            btn_style,
+            ID_MGR_TAB_SYS,
         )?;
-        let btn_toggle_batch = child(
+        let tab_settings = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("批量 / 文件夹导入"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_TOGGLE_BATCH,
-        )?;
-        let btn_open_local = child(
-            p,
-            w!("BUTTON"),
-            &crate::tr!("打开本地目录"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_OPEN_LOCAL_DIR,
+            &crate::tr!("安装目录与管理员密码"),
+            btn_style,
+            ID_MGR_TAB_SETTINGS,
         )?;
 
-        let lbl_name = child(p, w!("STATIC"), &crate::tr!("软件名称:"), 0, 65_130)?;
-        let name_edit = child(
-            p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_NAME_EDIT,
-        )?;
-        let lbl_category = child(p, w!("STATIC"), &crate::tr!("分类:"), 0, 65_131)?;
-        let category_edit = child(
-            p,
-            w!("EDIT"),
-            &crate::tr!("我的装机软件"),
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_CATEGORY_EDIT,
-        )?;
-        let lbl_url = child(
-            p,
-            w!("STATIC"),
-            &crate::tr!("下载链接（可直接粘贴“蓝奏云链接 + 密码”整段文本或普通直链）:"),
-            0,
-            65_132,
-        )?;
-        let url_edit = child(
-            p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_URL_EDIT,
-        )?;
-        let btn_test_link = child(
+        // Tab 1: 分类列表及管理按钮
+        let lbl_cat_title = child(p, w!("STATIC"), &crate::tr!("软件分类:"), 0, 65_180)?;
+        let cat_list = child(p, w!("SysListView32"), "", list_style, ID_CAT_LIST)?;
+        let cat_name_edit = child(p, w!("EDIT"), "", edit_style, ID_CAT_NAME_EDIT)?;
+        let btn_cat_add = child(p, w!("BUTTON"), &crate::tr!("新增"), btn_style, ID_CAT_ADD)?;
+        let btn_cat_rename = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("解析测试"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_TEST_LINK,
+            &crate::tr!("改名"),
+            btn_style,
+            ID_CAT_RENAME,
         )?;
-        let lbl_code = child(p, w!("STATIC"), &crate::tr!("提取码(选填):"), 0, 65_133)?;
-        let code_edit = child(
+        let btn_cat_delete = child(
             p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_CODE_EDIT,
+            w!("BUTTON"),
+            &crate::tr!("删除"),
+            btn_style,
+            ID_CAT_DELETE,
         )?;
-        let lbl_strategy = child(p, w!("STATIC"), &crate::tr!("安装方式:"), 0, 65_134)?;
-        let strategy_combo = child(
+        let btn_cat_up = child(p, w!("BUTTON"), &crate::tr!("上移"), btn_style, ID_CAT_UP)?;
+        let btn_cat_down = child(p, w!("BUTTON"), &crate::tr!("下移"), btn_style, ID_CAT_DOWN)?;
+
+        // Tab 1: 软件搜索、软件列表及操作按钮
+        let lbl_sw_search = child(p, w!("STATIC"), &crate::tr!("筛选:"), 0, 65_181)?;
+        let sw_search_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_SEARCH_EDIT)?;
+        let sw_list = child(p, w!("SysListView32"), "", list_style, ID_SW_LIST)?;
+        let btn_sw_new = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("新增软件"),
+            btn_style,
+            ID_SW_NEW,
+        )?;
+        let btn_sw_delete = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("删除软件"),
+            btn_style,
+            ID_SW_DELETE,
+        )?;
+        let btn_sw_up = child(p, w!("BUTTON"), &crate::tr!("上移"), btn_style, ID_SW_UP)?;
+        let btn_sw_down = child(p, w!("BUTTON"), &crate::tr!("下移"), btn_style, ID_SW_DOWN)?;
+        let btn_sw_batch = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("批量导入"),
+            btn_style,
+            ID_SW_TOGGLE_BATCH,
+        )?;
+
+        // Tab 1: 单条软件编辑器
+        let lbl_sw_name = child(p, w!("STATIC"), &crate::tr!("软件名称:"), 0, 65_182)?;
+        let sw_name_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_NAME_EDIT)?;
+        let lbl_sw_cat = child(p, w!("STATIC"), &crate::tr!("所属分类:"), 0, 65_183)?;
+        let sw_cat_combo = child(
             p,
             w!("COMBOBOX"),
             "",
-            CBS_DROPDOWNLIST | WS_VSCROLL.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_STRATEGY_COMBO,
+            CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32,
+            ID_SW_CAT_COMBO,
         )?;
-        for option in [
-            crate::tr!("智能自动识别（推荐：自动判别安装/解压/单文件）"),
-            crate::tr!("常规安装包（MSI / Inno / NSIS / 静默参数）"),
-            crate::tr!("压缩包绿色解压（.7z / .zip / .rar）"),
-            crate::tr!("单文件绿色工具（独立目录 + 快捷方式）"),
-        ] {
-            let text = wide(&option);
-            let _ = SendMessageW(
-                strategy_combo,
-                CB_ADDSTRING,
-                WPARAM(0),
-                LPARAM(text.as_ptr() as isize),
-            );
-        }
-        let _ = SendMessageW(strategy_combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-
-        let lbl_silent = child(
-            p,
-            w!("STATIC"),
-            &crate::tr!("自定义静默参数（仅安装包覆盖时选填，如 /VERYSILENT，留空自动识别）:"),
-            0,
-            65_135,
-        )?;
-        let silent_args_edit = child(
-            p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_SILENT_ARGS_EDIT,
-        )?;
-        let desktop_chk = child(
+        let lbl_sw_url = child(p, w!("STATIC"), &crate::tr!("下载链接:"), 0, 65_184)?;
+        let sw_url_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_URL_EDIT)?;
+        let btn_sw_test_link = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("桌面快捷方式"),
+            &crate::tr!("测试解析"),
+            btn_style,
+            ID_SW_TEST_LINK,
+        )?;
+        let lbl_sw_code = child(p, w!("STATIC"), &crate::tr!("提取码:"), 0, 65_185)?;
+        let sw_code_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_CODE_EDIT)?;
+        let lbl_sw_filename = child(p, w!("STATIC"), &crate::tr!("快捷路径(选填):"), 0, 65_186)?;
+        let sw_filename_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_FILENAME_EDIT)?;
+        let lbl_sw_strategy = child(p, w!("STATIC"), &crate::tr!("安装方式:"), 0, 65_187)?;
+        let sw_strategy_combo = child(
+            p,
+            w!("COMBOBOX"),
+            "",
+            CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32 | WS_VSCROLL.0 as i32,
+            ID_SW_STRATEGY_COMBO,
+        )?;
+        let lbl_sw_silent = child(p, w!("STATIC"), &crate::tr!("静默参数:"), 0, 65_188)?;
+        let sw_silent_edit = child(p, w!("EDIT"), "", edit_style, ID_SW_SILENT_ARGS_EDIT)?;
+        let sw_desktop_chk = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("创建桌面快捷方式"),
             BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
-            ID_SWM_DESKTOP_CHK,
+            ID_SW_DESKTOP_CHK,
         )?;
-        let start_menu_chk = child(
+        let sw_start_menu_chk = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("开始菜单快捷方式"),
+            &crate::tr!("添加到开始菜单"),
             BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
-            ID_SWM_START_MENU_CHK,
+            ID_SW_START_MENU_CHK,
         )?;
-        set_checkbox(desktop_chk, true);
-        set_checkbox(start_menu_chk, true);
-
-        let btn_save_item = child(
+        let btn_sw_save_item = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("保存 / 添加到列表"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_SAVE_ITEM,
+            &crate::tr!("保存当前软件"),
+            btn_style,
+            ID_SW_SAVE_ITEM,
         )?;
 
-        // Batch / folder controls
-        let lbl_folder_url = child(
-            p,
-            w!("STATIC"),
-            &crate::tr!("蓝奏云文件夹分享链接（自动读取文件夹内所有软件）:"),
-            0,
-            65_136,
-        )?;
-        let batch_folder_url_edit = child(
-            p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_BATCH_FOLDER_URL,
-        )?;
-        let lbl_folder_code = child(p, w!("STATIC"), &crate::tr!("提取码:"), 0, 65_137)?;
-        let batch_folder_code_edit = child(
-            p,
-            w!("EDIT"),
-            "",
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_BATCH_FOLDER_CODE,
-        )?;
+        // Tab 1: 批量导入面板
+        let lbl_batch_folder = child(p, w!("STATIC"), &crate::tr!("蓝奏文件夹链接:"), 0, 65_189)?;
+        let batch_folder_url = child(p, w!("EDIT"), "", edit_style, ID_SW_BATCH_FOLDER_URL)?;
+        let lbl_batch_code = child(p, w!("STATIC"), &crate::tr!("密码(选填):"), 0, 65_190)?;
+        let batch_folder_code = child(p, w!("EDIT"), "", edit_style, ID_SW_BATCH_FOLDER_CODE)?;
         let btn_fetch_folder = child(
             p,
             w!("BUTTON"),
             &crate::tr!("读取文件夹"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_FETCH_FOLDER,
+            btn_style,
+            ID_SW_FETCH_FOLDER,
         )?;
-        let lbl_batch_text = child(
+        let lbl_batch_hint = child(
             p,
             w!("STATIC"),
-            &crate::tr!("多行批量粘贴（每行一条，支持“软件名 蓝奏链接 密码”或直链）:"),
+            &crate::tr!("每行一条“名称|链接|提取码”或直接粘贴蓝奏云分享文本:"),
             0,
-            65_138,
+            65_191,
         )?;
-        let batch_text_edit = child(
+        let batch_text = child(
             p,
             w!("EDIT"),
             "",
-            (WS_BORDER.0 | WS_VSCROLL.0 | WS_TABSTOP.0) as i32
-                | ES_MULTILINE
+            ES_MULTILINE
                 | ES_AUTOVSCROLL
-                | ES_WANTRETURN,
-            ID_SWM_BATCH_TEXT,
+                | ES_WANTRETURN
+                | WS_VSCROLL.0 as i32
+                | WS_BORDER.0 as i32
+                | WS_TABSTOP.0 as i32,
+            ID_SW_BATCH_TEXT,
         )?;
         let btn_confirm_batch = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("确认批量加入列表"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_CONFIRM_BATCH,
+            &crate::tr!("导入到当前分类"),
+            btn_style,
+            ID_SW_CONFIRM_BATCH,
         )?;
         let btn_cancel_batch = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("返回单条编辑"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_CANCEL_BATCH,
+            &crate::tr!("返回编辑"),
+            btn_style,
+            ID_SW_CANCEL_BATCH,
         )?;
 
-        let status_label = child(
+        // Tab 2: 自定义系统镜像管理
+        let lbl_sys_search = child(p, w!("STATIC"), &crate::tr!("筛选:"), 0, 65_192)?;
+        let sys_search_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_SEARCH_EDIT)?;
+        let sys_list = child(p, w!("SysListView32"), "", list_style, ID_SYS_LIST)?;
+        let btn_sys_new = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("新增镜像"),
+            btn_style,
+            ID_SYS_NEW,
+        )?;
+        let btn_sys_delete = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("删除镜像"),
+            btn_style,
+            ID_SYS_DELETE,
+        )?;
+        let btn_sys_up = child(p, w!("BUTTON"), &crate::tr!("上移"), btn_style, ID_SYS_UP)?;
+        let btn_sys_down = child(p, w!("BUTTON"), &crate::tr!("下移"), btn_style, ID_SYS_DOWN)?;
+
+        let lbl_sys_name = child(p, w!("STATIC"), &crate::tr!("镜像名称:"), 0, 65_193)?;
+        let sys_name_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_NAME_EDIT)?;
+        let lbl_sys_tag = child(p, w!("STATIC"), &crate::tr!("系统标签:"), 0, 65_194)?;
+        let sys_tag_edit = child(p, w!("EDIT"), "Win11", edit_style, ID_SYS_TAG_EDIT)?;
+        let lbl_sys_url = child(p, w!("STATIC"), &crate::tr!("镜像链接:"), 0, 65_195)?;
+        let sys_url_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_URL_EDIT)?;
+        let btn_sys_test_link = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("测试解析"),
+            btn_style,
+            ID_SYS_TEST_LINK,
+        )?;
+        let lbl_sys_code = child(p, w!("STATIC"), &crate::tr!("蓝奏提取码:"), 0, 65_196)?;
+        let sys_code_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_CODE_EDIT)?;
+        let lbl_sys_filename = child(p, w!("STATIC"), &crate::tr!("保存文件名:"), 0, 65_197)?;
+        let sys_filename_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_FILENAME_EDIT)?;
+        let lbl_sys_sha256 = child(p, w!("STATIC"), &crate::tr!("SHA-256(选填):"), 0, 65_198)?;
+        let sys_sha256_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_SHA256_EDIT)?;
+        let btn_sys_save_item = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("保存当前镜像"),
+            btn_style,
+            ID_SYS_SAVE_ITEM,
+        )?;
+
+        // Tab 3: 默认安装目录与管理员密码修改
+        let lbl_loc_title = child(
             p,
             w!("STATIC"),
-            &crate::tr!(
-                "提示：填写右侧信息后点“保存 / 添加到列表”，最后点底部“确定”保存全部配置。"
-            ),
+            &crate::tr!("软件默认安装目录策略:"),
             0,
-            65_139,
+            65_199,
         )?;
-
-        let include_official_chk = child(
+        let loc_d = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("同时在软件列表中显示官方默认软件源（取消勾选则仅显示你的自用软件）"),
-            BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
-            ID_SWM_INCLUDE_OFFICIAL,
-        )?;
-        set_checkbox(
-            include_official_chk,
-            initial_sources.include_official_source,
-        );
-
-        let location_d = child(
-            p,
-            w!("BUTTON"),
-            &crate::tr!("默认装到 D 盘 (D:\\Program Files，无D盘自动转C盘)"),
+            &crate::tr!("默认安装到 D:\\Program Files（未检测到 D 盘时自动安装到 C 盘）"),
             BS_AUTORADIOBUTTON | WS_GROUP.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_LOC_D,
+            ID_SET_LOC_D,
         )?;
-        let location_c = child(
+        let loc_c = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("装到 C 盘 (C:\\Program Files)"),
+            &crate::tr!("固定安装到 C:\\Program Files"),
             BS_AUTORADIOBUTTON | WS_TABSTOP.0 as i32,
-            ID_SWM_LOC_C,
+            ID_SET_LOC_C,
         )?;
-        let location_custom = child(
+        let loc_custom = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("自定义目录:"),
+            &crate::tr!("自定义安装目录:"),
             BS_AUTORADIOBUTTON | WS_TABSTOP.0 as i32,
-            ID_SWM_LOC_CUSTOM,
+            ID_SET_LOC_CUSTOM,
         )?;
-        let location_edit = child(
-            p,
-            w!("EDIT"),
-            initial_location.custom_directory.trim(),
-            ES_AUTOHSCROLL | WS_BORDER.0 as i32 | WS_TABSTOP.0 as i32,
-            ID_SWM_LOC_EDIT,
-        )?;
-        let location_browse = child(
+        let loc_edit = child(p, w!("EDIT"), "", edit_style, ID_SET_LOC_EDIT)?;
+        let btn_loc_browse = child(
             p,
             w!("BUTTON"),
             &crate::tr!("浏览..."),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_SWM_LOC_BROWSE,
+            btn_style,
+            ID_SET_LOC_BROWSE,
+        )?;
+        let btn_open_local_dir = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("打开本地 custom_apps 目录"),
+            btn_style,
+            ID_SET_OPEN_LOCAL_DIR,
         )?;
 
-        let dialog = Self {
+        let lbl_pwd_title = child(
+            p,
+            w!("STATIC"),
+            &crate::tr!("修改管理员控制台密码（修改后请点右下角“保存全部配置”）:"),
+            0,
+            65_200,
+        )?;
+        let lbl_old_pwd = child(p, w!("STATIC"), &crate::tr!("当前密码:"), 0, 65_201)?;
+        let old_pwd_edit = child(
+            p,
+            w!("EDIT"),
+            "",
+            ES_PASSWORD_STYLE | edit_style,
+            ID_SET_OLD_PWD_EDIT,
+        )?;
+        let lbl_new_pwd = child(p, w!("STATIC"), &crate::tr!("新密码(>=4位):"), 0, 65_202)?;
+        let new_pwd_edit = child(
+            p,
+            w!("EDIT"),
+            "",
+            ES_PASSWORD_STYLE | edit_style,
+            ID_SET_NEW_PWD_EDIT,
+        )?;
+        let lbl_confirm_pwd = child(p, w!("STATIC"), &crate::tr!("确认新密码:"), 0, 65_203)?;
+        let confirm_pwd_edit = child(
+            p,
+            w!("EDIT"),
+            "",
+            ES_PASSWORD_STYLE | edit_style,
+            ID_SET_CONFIRM_PWD_EDIT,
+        )?;
+        let btn_change_pwd = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("确认修改密码"),
+            btn_style,
+            ID_SET_CHANGE_PWD_BTN,
+        )?;
+
+        let mut dialog = Self {
             shell,
-            items: initial_sources.items.clone(),
-            selected_index: if initial_sources.items.is_empty() {
-                None
-            } else {
-                Some(0)
-            },
+            catalog,
+            active_tab: ConsoleTab::SoftwareCatalog,
+            selected_cat: 0,
+            selected_sw: None,
+            visible_sw_indices: Vec::new(),
+            selected_sys: None,
+            visible_sys_indices: Vec::new(),
             batch_mode: false,
             async_rx: None,
             list_update_guard: Cell::new(false),
-            list,
-            btn_new,
-            btn_delete,
-            btn_toggle_batch,
-            btn_open_local,
-            lbl_name,
-            name_edit,
-            lbl_category,
-            category_edit,
-            lbl_url,
-            url_edit,
-            btn_test_link,
-            lbl_code,
-            code_edit,
-            lbl_strategy,
-            strategy_combo,
-            lbl_silent,
-            silent_args_edit,
-            desktop_chk,
-            start_menu_chk,
-            btn_save_item,
-            lbl_folder_url,
-            batch_folder_url_edit,
-            lbl_folder_code,
-            batch_folder_code_edit,
+            tab_sw,
+            tab_sys,
+            tab_settings,
+            lbl_cat_title,
+            cat_list,
+            cat_name_edit,
+            btn_cat_add,
+            btn_cat_rename,
+            btn_cat_delete,
+            btn_cat_up,
+            btn_cat_down,
+            lbl_sw_search,
+            sw_search_edit,
+            sw_list,
+            btn_sw_new,
+            btn_sw_delete,
+            btn_sw_up,
+            btn_sw_down,
+            btn_sw_batch,
+            lbl_sw_name,
+            sw_name_edit,
+            lbl_sw_cat,
+            sw_cat_combo,
+            lbl_sw_url,
+            sw_url_edit,
+            btn_sw_test_link,
+            lbl_sw_code,
+            sw_code_edit,
+            lbl_sw_filename,
+            sw_filename_edit,
+            lbl_sw_strategy,
+            sw_strategy_combo,
+            lbl_sw_silent,
+            sw_silent_edit,
+            sw_desktop_chk,
+            sw_start_menu_chk,
+            btn_sw_save_item,
+            lbl_batch_folder,
+            batch_folder_url,
+            lbl_batch_code,
+            batch_folder_code,
             btn_fetch_folder,
-            lbl_batch_text,
-            batch_text_edit,
+            lbl_batch_hint,
+            batch_text,
             btn_confirm_batch,
             btn_cancel_batch,
-            status_label,
-            include_official_chk,
-            location_d,
-            location_c,
-            location_custom,
-            location_edit,
-            location_browse,
+            lbl_sys_search,
+            sys_search_edit,
+            sys_list,
+            btn_sys_new,
+            btn_sys_delete,
+            btn_sys_up,
+            btn_sys_down,
+            lbl_sys_name,
+            sys_name_edit,
+            lbl_sys_tag,
+            sys_tag_edit,
+            lbl_sys_url,
+            sys_url_edit,
+            btn_sys_test_link,
+            lbl_sys_code,
+            sys_code_edit,
+            lbl_sys_filename,
+            sys_filename_edit,
+            lbl_sys_sha256,
+            sys_sha256_edit,
+            btn_sys_save_item,
+            lbl_loc_title,
+            loc_d,
+            loc_c,
+            loc_custom,
+            loc_edit,
+            btn_loc_browse,
+            btn_open_local_dir,
+            lbl_pwd_title,
+            lbl_old_pwd,
+            old_pwd_edit,
+            lbl_new_pwd,
+            new_pwd_edit,
+            lbl_confirm_pwd,
+            confirm_pwd_edit,
+            btn_change_pwd,
         };
 
-        dialog.init_location(initial_location);
+        dialog.init_lists_and_combos();
+        dialog.init_location_controls();
+        dialog.refresh_cat_list();
+        dialog.refresh_sw_list();
+        dialog.refresh_sys_list();
+        dialog.sync_sw_editor_from_selection();
+        dialog.sync_sys_editor_from_selection();
         dialog.apply_theme();
-        dialog.populate_list();
-        if let Some(idx) = dialog.selected_index {
-            dialog.load_item_into_editor(idx);
-        } else {
-            dialog.clear_editor();
-        }
-        dialog.sync_mode_visibility();
+        dialog.update_tab_titles();
+        dialog.update_visibility();
         dialog.layout();
         Ok(dialog)
     }
 
     pub unsafe fn show_modeless(&mut self) {
+        self.layout();
         self.shell.show_modeless();
     }
 
-    pub unsafe fn relocalize_and_refresh(&mut self) {
-        self.apply_theme();
+    unsafe fn init_lists_and_combos(&self) {
+        let ex_style = LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
+        for list in [self.cat_list, self.sw_list, self.sys_list] {
+            let _ = SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), ex_style);
+        }
+        insert_column(self.cat_list, 0, &crate::tr!("分类名称 (数量)"), 155);
+        insert_column(self.sw_list, 0, &crate::tr!("软件名称"), 165);
+        insert_column(self.sw_list, 1, &crate::tr!("来源"), 65);
+        insert_column(self.sys_list, 0, &crate::tr!("系统镜像名称"), 225);
+        insert_column(self.sys_list, 1, &crate::tr!("标签"), 75);
+
+        for strategy in [
+            "智能识别（自动判断直装包/压缩包）",
+            "传统安装包（EXE/MSI 静默安装）",
+            "绿色免安装（解压并建快捷方式）",
+            "单文件绿色程序（复制并建快捷方式）",
+            "压缩包嵌套安装包（解压后找安装程序）",
+        ] {
+            let mut label = wide(strategy);
+            let _ = SendMessageW(
+                self.sw_strategy_combo,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(label.as_mut_ptr() as isize),
+            );
+        }
+        let _ = SendMessageW(self.sw_strategy_combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+    }
+
+    unsafe fn init_location_controls(&mut self) {
+        let loc = self.catalog.location.clone();
+        set_window_text(self.loc_edit, &loc.custom_directory);
+        set_check(
+            self.loc_d,
+            loc.preference == InstallDrivePreference::PreferDDrive,
+        );
+        set_check(
+            self.loc_c,
+            loc.preference == InstallDrivePreference::ForceCDrive,
+        );
+        set_check(
+            self.loc_custom,
+            loc.preference == InstallDrivePreference::CustomPath,
+        );
+        self.sync_location_enablement();
+    }
+
+    unsafe fn sync_location_enablement(&mut self) {
+        let custom = get_check(self.loc_custom);
+        self.catalog.location.preference = if get_check(self.loc_d) {
+            InstallDrivePreference::PreferDDrive
+        } else if get_check(self.loc_c) {
+            InstallDrivePreference::ForceCDrive
+        } else {
+            InstallDrivePreference::CustomPath
+        };
+        self.catalog.location.custom_directory = read_window_text(self.loc_edit).trim().to_string();
+        let _ = EnableWindow(self.loc_edit, custom);
+        let _ = EnableWindow(self.btn_loc_browse, custom);
+    }
+
+    unsafe fn set_status_hint(&mut self, hint: &str) {
+        self.shell.relocalize(
+            &crate::tr!("自定义镜像与软件总控制台"),
+            &crate::tr!("自定义镜像与软件总控制台"),
+            hint,
+            &crate::tr!("保存全部配置"),
+        );
+    }
+
+    unsafe fn refresh_cat_list(&mut self) {
+        self.list_update_guard.set(true);
+        let _ = SendMessageW(self.cat_list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        let _ = SendMessageW(self.sw_cat_combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        if self.selected_cat >= self.catalog.software_categories.len() {
+            self.selected_cat = self.catalog.software_categories.len().saturating_sub(1);
+        }
+        for (idx, cat) in self.catalog.software_categories.iter().enumerate() {
+            let title = format!("{} ({})", cat.name, cat.items.len());
+            insert_row(self.cat_list, idx as i32, &title);
+            let mut combo_text = wide(&cat.name);
+            let _ = SendMessageW(
+                self.sw_cat_combo,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(combo_text.as_mut_ptr() as isize),
+            );
+        }
+        if !self.catalog.software_categories.is_empty() {
+            select_list_row(self.cat_list, self.selected_cat as i32);
+            let _ = SendMessageW(
+                self.sw_cat_combo,
+                CB_SETCURSEL,
+                WPARAM(self.selected_cat),
+                LPARAM(0),
+            );
+            set_window_text(
+                self.cat_name_edit,
+                &self.catalog.software_categories[self.selected_cat].name,
+            );
+        } else {
+            set_window_text(self.cat_name_edit, "");
+        }
+        self.list_update_guard.set(false);
+    }
+
+    unsafe fn refresh_sw_list(&mut self) {
+        self.list_update_guard.set(true);
+        let _ = SendMessageW(self.sw_list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        let query = read_window_text(self.sw_search_edit);
+        let items = self
+            .catalog
+            .software_categories
+            .get(self.selected_cat)
+            .map(|c| c.items.as_slice())
+            .unwrap_or(&[]);
+        self.visible_sw_indices = filter_software_indices(items, &query);
+        for (row_idx, &actual_idx) in self.visible_sw_indices.iter().enumerate() {
+            let entry = &items[actual_idx];
+            insert_row(self.sw_list, row_idx as i32, &entry.name);
+            let src_label = if is_lanzou_url(&entry.url) {
+                "蓝奏云"
+            } else {
+                "直链"
+            };
+            set_subitem(self.sw_list, row_idx as i32, 1, src_label);
+        }
+        if let Some(actual) = self.selected_sw {
+            if let Some(pos) = self.visible_sw_indices.iter().position(|&i| i == actual) {
+                select_list_row(self.sw_list, pos as i32);
+            } else {
+                self.selected_sw = None;
+            }
+        }
+        self.list_update_guard.set(false);
+    }
+
+    unsafe fn sync_sw_editor_from_selection(&self) {
+        let _ = SendMessageW(
+            self.sw_cat_combo,
+            CB_SETCURSEL,
+            WPARAM(self.selected_cat),
+            LPARAM(0),
+        );
+        let entry = self
+            .catalog
+            .software_categories
+            .get(self.selected_cat)
+            .and_then(|c| self.selected_sw.and_then(|i| c.items.get(i)));
+        if let Some(item) = entry {
+            set_window_text(self.sw_name_edit, &item.name);
+            set_window_text(self.sw_url_edit, &item.url);
+            set_window_text(self.sw_code_edit, &item.extraction_code);
+            set_window_text(self.sw_filename_edit, &item.shortcut_target_rel);
+            let combo_idx = deploy_kind_combo_index(item.deploy_kind);
+            let _ = SendMessageW(
+                self.sw_strategy_combo,
+                CB_SETCURSEL,
+                WPARAM(combo_idx),
+                LPARAM(0),
+            );
+            set_window_text(self.sw_silent_edit, &item.custom_silent_args);
+            set_check(self.sw_desktop_chk, item.create_desktop_shortcut);
+            set_check(self.sw_start_menu_chk, item.create_start_menu_shortcut);
+        } else {
+            set_window_text(self.sw_name_edit, "");
+            set_window_text(self.sw_url_edit, "");
+            set_window_text(self.sw_code_edit, "");
+            set_window_text(self.sw_filename_edit, "");
+            let _ = SendMessageW(self.sw_strategy_combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+            set_window_text(self.sw_silent_edit, "");
+            set_check(self.sw_desktop_chk, true);
+            set_check(self.sw_start_menu_chk, false);
+        }
+    }
+
+    unsafe fn refresh_sys_list(&mut self) {
+        self.list_update_guard.set(true);
+        let _ = SendMessageW(self.sys_list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        let query = read_window_text(self.sys_search_edit);
+        self.visible_sys_indices = filter_system_indices(&self.catalog.custom_systems, &query);
+        for (row_idx, &actual_idx) in self.visible_sys_indices.iter().enumerate() {
+            let sys = &self.catalog.custom_systems[actual_idx];
+            insert_row(self.sys_list, row_idx as i32, &sys.display_name);
+            let tag = if sys.os_tag.trim().is_empty() {
+                if sys.is_win11() {
+                    "Win11"
+                } else {
+                    "Win10"
+                }
+            } else {
+                sys.os_tag.as_str()
+            };
+            set_subitem(self.sys_list, row_idx as i32, 1, tag);
+        }
+        if let Some(actual) = self.selected_sys {
+            if let Some(pos) = self.visible_sys_indices.iter().position(|&i| i == actual) {
+                select_list_row(self.sys_list, pos as i32);
+            } else {
+                self.selected_sys = None;
+            }
+        }
+        self.list_update_guard.set(false);
+    }
+
+    unsafe fn sync_sys_editor_from_selection(&self) {
+        if let Some(sys) = self
+            .selected_sys
+            .and_then(|i| self.catalog.custom_systems.get(i))
+        {
+            set_window_text(self.sys_name_edit, &sys.display_name);
+            set_window_text(self.sys_tag_edit, &sys.os_tag);
+            set_window_text(self.sys_url_edit, &sys.download_url);
+            set_window_text(self.sys_code_edit, &sys.extraction_code);
+            set_window_text(self.sys_filename_edit, &sys.filename);
+            set_window_text(self.sys_sha256_edit, &sys.sha256);
+        } else {
+            set_window_text(self.sys_name_edit, "");
+            set_window_text(self.sys_tag_edit, "Win11");
+            set_window_text(self.sys_url_edit, "");
+            set_window_text(self.sys_code_edit, "");
+            set_window_text(self.sys_filename_edit, "");
+            set_window_text(self.sys_sha256_edit, "");
+        }
+    }
+
+    pub unsafe fn handle_list_selection_changed(&mut self, list_hwnd: HWND) {
+        if self.list_update_guard.get() {
+            return;
+        }
+        let row = selected_list_row(list_hwnd);
+        if list_hwnd == self.cat_list {
+            if let Some(cat_idx) = row {
+                if cat_idx < self.catalog.software_categories.len() && cat_idx != self.selected_cat
+                {
+                    self.selected_cat = cat_idx;
+                    self.selected_sw = None;
+                    set_window_text(
+                        self.cat_name_edit,
+                        &self.catalog.software_categories[cat_idx].name,
+                    );
+                    self.refresh_sw_list();
+                    self.sync_sw_editor_from_selection();
+                }
+            }
+        } else if list_hwnd == self.sw_list {
+            self.selected_sw = row.and_then(|r| self.visible_sw_indices.get(r).copied());
+            self.sync_sw_editor_from_selection();
+        } else if list_hwnd == self.sys_list {
+            self.selected_sys = row.and_then(|r| self.visible_sys_indices.get(r).copied());
+            self.sync_sys_editor_from_selection();
+        }
+    }
+
+    pub unsafe fn handle_command(&mut self, _owner: HWND, command_id: u16, notification: u16) {
+        if notification == EN_CHANGE as u16 {
+            match command_id {
+                ID_SW_SEARCH_EDIT => {
+                    self.refresh_sw_list();
+                    self.sync_sw_editor_from_selection();
+                }
+                ID_SYS_SEARCH_EDIT => {
+                    self.refresh_sys_list();
+                    self.sync_sys_editor_from_selection();
+                }
+                ID_SET_LOC_EDIT => {
+                    self.catalog.location.custom_directory =
+                        read_window_text(self.loc_edit).trim().to_string();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if notification != BN_CLICKED as u16 && notification != CBN_SELCHANGE as u16 {
+            return;
+        }
+
+        match command_id {
+            ID_MGR_TAB_SW => self.switch_tab(ConsoleTab::SoftwareCatalog),
+            ID_MGR_TAB_SYS => self.switch_tab(ConsoleTab::CustomSystems),
+            ID_MGR_TAB_SETTINGS => self.switch_tab(ConsoleTab::SettingsAndPassword),
+
+            // 分类 CRUD 与排序
+            ID_CAT_ADD => {
+                let name = read_window_text(self.cat_name_edit).trim().to_string();
+                let final_name = if name.is_empty() {
+                    format!("自定义分类 {}", self.catalog.software_categories.len() + 1)
+                } else {
+                    name
+                };
+                if self
+                    .catalog
+                    .software_categories
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&final_name))
+                {
+                    self.set_status_hint(&crate::tr!("已存在同名分类“{}”。", final_name));
+                    return;
+                }
+                self.catalog
+                    .software_categories
+                    .push(ManagedSoftwareCategory {
+                        id: String::new(),
+                        name: final_name.clone(),
+                        description: String::new(),
+                        items: Vec::new(),
+                    });
+                self.catalog.normalize();
+                self.selected_cat = self.catalog.software_categories.len() - 1;
+                self.selected_sw = None;
+                self.refresh_cat_list();
+                self.refresh_sw_list();
+                self.sync_sw_editor_from_selection();
+                self.set_status_hint(&crate::tr!("已新增分类“{}”。", final_name));
+            }
+            ID_CAT_RENAME => {
+                let new_name = read_window_text(self.cat_name_edit).trim().to_string();
+                if new_name.is_empty() {
+                    self.set_status_hint(&crate::tr!("请输入新的分类名称。"));
+                    return;
+                }
+                if self
+                    .catalog
+                    .software_categories
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| i != self.selected_cat && c.name.eq_ignore_ascii_case(&new_name))
+                {
+                    self.set_status_hint(&crate::tr!("已有其他同名分类“{}”。", new_name));
+                    return;
+                }
+                if let Some(cat) = self.catalog.software_categories.get_mut(self.selected_cat) {
+                    cat.name = new_name.clone();
+                    for item in &mut cat.items {
+                        item.category = new_name.clone();
+                    }
+                    self.refresh_cat_list();
+                    self.set_status_hint(&crate::tr!("分类已重命名为“{}”。", new_name));
+                }
+            }
+            ID_CAT_DELETE => {
+                if self.catalog.software_categories.len() <= 1 {
+                    self.set_status_hint(&crate::tr!("至少需保留 1 个软件分类。"));
+                    return;
+                }
+                if self.selected_cat < self.catalog.software_categories.len() {
+                    let removed = self.catalog.software_categories.remove(self.selected_cat);
+                    self.selected_cat = self
+                        .selected_cat
+                        .min(self.catalog.software_categories.len().saturating_sub(1));
+                    self.selected_sw = None;
+                    self.refresh_cat_list();
+                    self.refresh_sw_list();
+                    self.sync_sw_editor_from_selection();
+                    self.set_status_hint(&crate::tr!("已删除分类“{}”。", removed.name));
+                }
+            }
+            ID_CAT_UP => {
+                if self.selected_cat > 0
+                    && self.selected_cat < self.catalog.software_categories.len()
+                {
+                    self.catalog
+                        .software_categories
+                        .swap(self.selected_cat, self.selected_cat - 1);
+                    self.selected_cat -= 1;
+                    self.refresh_cat_list();
+                }
+            }
+            ID_CAT_DOWN => {
+                if self.selected_cat + 1 < self.catalog.software_categories.len() {
+                    self.catalog
+                        .software_categories
+                        .swap(self.selected_cat, self.selected_cat + 1);
+                    self.selected_cat += 1;
+                    self.refresh_cat_list();
+                }
+            }
+
+            // 软件列表操作
+            ID_SW_NEW => {
+                self.batch_mode = false;
+                self.selected_sw = None;
+                self.update_visibility();
+                self.sync_sw_editor_from_selection();
+                let _ = SetFocus(self.sw_name_edit);
+                self.set_status_hint(&crate::tr!("请在右侧填写新软件信息后点击“保存当前软件”。"));
+            }
+            ID_SW_DELETE => {
+                if let (Some(idx), Some(cat)) = (
+                    self.selected_sw,
+                    self.catalog.software_categories.get_mut(self.selected_cat),
+                ) {
+                    if idx < cat.items.len() {
+                        let removed = cat.items.remove(idx);
+                        self.selected_sw = None;
+                        self.refresh_cat_list();
+                        self.refresh_sw_list();
+                        self.sync_sw_editor_from_selection();
+                        self.set_status_hint(&crate::tr!("已删除软件“{}”。", removed.name));
+                    }
+                }
+            }
+            ID_SW_UP => {
+                if let (Some(idx), Some(cat)) = (
+                    self.selected_sw,
+                    self.catalog.software_categories.get_mut(self.selected_cat),
+                ) {
+                    if idx > 0 && idx < cat.items.len() {
+                        cat.items.swap(idx, idx - 1);
+                        self.selected_sw = Some(idx - 1);
+                        self.refresh_sw_list();
+                    }
+                }
+            }
+            ID_SW_DOWN => {
+                if let (Some(idx), Some(cat)) = (
+                    self.selected_sw,
+                    self.catalog.software_categories.get_mut(self.selected_cat),
+                ) {
+                    if idx + 1 < cat.items.len() {
+                        cat.items.swap(idx, idx + 1);
+                        self.selected_sw = Some(idx + 1);
+                        self.refresh_sw_list();
+                    }
+                }
+            }
+            ID_SW_TOGGLE_BATCH => {
+                self.batch_mode = !self.batch_mode;
+                self.update_visibility();
+                self.layout();
+            }
+            ID_SW_CANCEL_BATCH => {
+                self.batch_mode = false;
+                self.update_visibility();
+                self.layout();
+            }
+            ID_SW_TEST_LINK => {
+                self.start_async_link_test(AsyncTarget::SoftwareLink);
+            }
+            ID_SW_SAVE_ITEM => {
+                self.save_current_software_item();
+            }
+            ID_SW_FETCH_FOLDER => {
+                self.start_async_fetch_folder();
+            }
+            ID_SW_CONFIRM_BATCH => {
+                self.confirm_batch_import();
+            }
+
+            // Tab 2: 自定义系统镜像操作
+            ID_SYS_NEW => {
+                self.selected_sys = None;
+                self.sync_sys_editor_from_selection();
+                let _ = SetFocus(self.sys_name_edit);
+                self.set_status_hint(&crate::tr!(
+                    "请填写自定义系统镜像信息后点击“保存当前镜像”。"
+                ));
+            }
+            ID_SYS_DELETE => {
+                if let Some(idx) = self.selected_sys {
+                    if idx < self.catalog.custom_systems.len() {
+                        let removed = self.catalog.custom_systems.remove(idx);
+                        self.selected_sys = None;
+                        self.refresh_sys_list();
+                        self.sync_sys_editor_from_selection();
+                        self.set_status_hint(&crate::tr!("已删除镜像“{}”。", removed.display_name));
+                    }
+                }
+            }
+            ID_SYS_UP => {
+                if let Some(idx) = self.selected_sys {
+                    if idx > 0 && idx < self.catalog.custom_systems.len() {
+                        self.catalog.custom_systems.swap(idx, idx - 1);
+                        self.selected_sys = Some(idx - 1);
+                        self.refresh_sys_list();
+                    }
+                }
+            }
+            ID_SYS_DOWN => {
+                if let Some(idx) = self.selected_sys {
+                    if idx + 1 < self.catalog.custom_systems.len() {
+                        self.catalog.custom_systems.swap(idx, idx + 1);
+                        self.selected_sys = Some(idx + 1);
+                        self.refresh_sys_list();
+                    }
+                }
+            }
+            ID_SYS_TEST_LINK => {
+                self.start_async_link_test(AsyncTarget::SystemLink);
+            }
+            ID_SYS_SAVE_ITEM => {
+                self.save_current_system_item();
+            }
+
+            // Tab 3: 目录策略与管理员密码修改
+            ID_SET_LOC_D | ID_SET_LOC_C | ID_SET_LOC_CUSTOM => {
+                self.sync_location_enablement();
+            }
+            ID_SET_LOC_BROWSE => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    set_window_text(self.loc_edit, &folder.to_string_lossy());
+                    set_check(self.loc_d, false);
+                    set_check(self.loc_c, false);
+                    set_check(self.loc_custom, true);
+                    self.sync_location_enablement();
+                }
+                self.shell.show_modeless();
+            }
+            ID_SET_OPEN_LOCAL_DIR => {
+                if let Ok(root) = ensure_executable_custom_apps_dirs() {
+                    let target = wide(&root);
+                    let _ = ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(target.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    );
+                }
+            }
+            ID_SET_CHANGE_PWD_BTN => {
+                let old = read_window_text(self.old_pwd_edit);
+                let new_pwd = read_window_text(self.new_pwd_edit);
+                let confirm = read_window_text(self.confirm_pwd_edit);
+                if new_pwd != confirm {
+                    self.set_status_hint(&crate::tr!("两次输入的新管理员密码不一致。"));
+                    return;
+                }
+                match update_master_catalog_password(&mut self.catalog, &old, &new_pwd) {
+                    Ok(()) => {
+                        set_window_text(self.old_pwd_edit, "");
+                        set_window_text(self.new_pwd_edit, "");
+                        set_window_text(self.confirm_pwd_edit, "");
+                        self.set_status_hint(&crate::tr!(
+                            "管理员密码已更新，请点击右下角“保存全部配置”使其生效。"
+                        ));
+                    }
+                    Err(error) => {
+                        self.set_status_hint(&crate::tr!("修改管理员密码失败：{}", error));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn switch_tab(&mut self, tab: ConsoleTab) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        self.update_tab_titles();
+        self.update_visibility();
         self.layout();
+    }
+
+    unsafe fn update_tab_titles(&self) {
+        let t1 = if self.active_tab == ConsoleTab::SoftwareCatalog {
+            crate::tr!("[当前] 软件分类与软件")
+        } else {
+            crate::tr!("软件分类与软件")
+        };
+        let t2 = if self.active_tab == ConsoleTab::CustomSystems {
+            crate::tr!("[当前] 自定义系统镜像")
+        } else {
+            crate::tr!("自定义系统镜像")
+        };
+        let t3 = if self.active_tab == ConsoleTab::SettingsAndPassword {
+            crate::tr!("[当前] 安装目录与管理员密码")
+        } else {
+            crate::tr!("安装目录与管理员密码")
+        };
+        set_window_text(self.tab_sw, &t1);
+        set_window_text(self.tab_sys, &t2);
+        set_window_text(self.tab_settings, &t3);
+    }
+
+    unsafe fn start_async_link_test(&mut self, target: AsyncTarget) {
+        let (raw_url, raw_code, url_edit, code_edit) = match target {
+            AsyncTarget::SoftwareLink => (
+                read_window_text(self.sw_url_edit),
+                read_window_text(self.sw_code_edit),
+                self.sw_url_edit,
+                self.sw_code_edit,
+            ),
+            AsyncTarget::SystemLink => (
+                read_window_text(self.sys_url_edit),
+                read_window_text(self.sys_code_edit),
+                self.sys_url_edit,
+                self.sys_code_edit,
+            ),
+        };
+        let mut parsed_url = raw_url.trim().to_string();
+        let mut parsed_code = raw_code.trim().to_string();
+        if let Some(pasted) = parse_pasted_share_entry(&raw_url) {
+            parsed_url = pasted.url;
+            if parsed_code.is_empty() && !pasted.extraction_code.is_empty() {
+                parsed_code = pasted.extraction_code;
+                set_window_text(code_edit, &parsed_code);
+            }
+            set_window_text(url_edit, &parsed_url);
+        }
+        if !is_lanzou_url(&parsed_url) {
+            match validate_download_url(&parsed_url, true) {
+                Ok(_) => self.set_status_hint(&crate::tr!("直链格式有效，可用于多线程下载。")),
+                Err(err) => self.set_status_hint(&crate::tr!("链接格式无效：{}", err)),
+            }
+            return;
+        }
+        self.set_status_hint(&crate::tr!("正在解析蓝奏云分享链接..."));
+        let (tx, rx) = mpsc::channel();
+        self.async_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match crate::download::lanzou::resolve_lanzou_share(&parsed_url, &parsed_code)
+            {
+                Ok(info) => SwmAsyncResult::TestLink {
+                    target,
+                    ok: true,
+                    message: format!(
+                        "解析成功：{} ({})",
+                        info.filename,
+                        info.file_size.as_deref().unwrap_or("未知大小")
+                    ),
+                    resolved_name: Some(info.filename),
+                    file_size: info.file_size,
+                },
+                Err(error) => SwmAsyncResult::TestLink {
+                    target,
+                    ok: false,
+                    message: format!("蓝奏解析失败：{error}"),
+                    resolved_name: None,
+                    file_size: None,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    unsafe fn start_async_fetch_folder(&mut self) {
+        let raw_url = read_window_text(self.batch_folder_url);
+        let raw_code = read_window_text(self.batch_folder_code);
+        let mut folder_url = raw_url.trim().to_string();
+        let mut folder_code = raw_code.trim().to_string();
+        if let Some(pasted) = parse_pasted_share_entry(&raw_url) {
+            folder_url = pasted.url;
+            if folder_code.is_empty() && !pasted.extraction_code.is_empty() {
+                folder_code = pasted.extraction_code;
+                set_window_text(self.batch_folder_code, &folder_code);
+            }
+            set_window_text(self.batch_folder_url, &folder_url);
+        }
+        if !is_lanzou_folder_url(&folder_url) && !is_lanzou_url(&folder_url) {
+            self.set_status_hint(&crate::tr!("请输入有效的蓝奏云分享目录链接。"));
+            return;
+        }
+        self.set_status_hint(&crate::tr!("正在读取蓝奏云文件夹列表..."));
+        let (tx, rx) = mpsc::channel();
+        self.async_rx = Some(rx);
+        let code_copy = folder_code.clone();
+        std::thread::spawn(move || {
+            let res =
+                crate::download::lanzou::resolve_lanzou_folder_items(&folder_url, &folder_code)
+                    .map_err(|e| format!("{e}"));
+            let _ = tx.send(SwmAsyncResult::FetchFolder {
+                result: res,
+                extraction_code: code_copy,
+            });
+        });
+    }
+
+    unsafe fn save_current_software_item(&mut self) {
+        let name = read_window_text(self.sw_name_edit).trim().to_string();
+        let raw_url = read_window_text(self.sw_url_edit);
+        let mut source = raw_url.trim().to_string();
+        let mut code = read_window_text(self.sw_code_edit).trim().to_string();
+        if let Some(pasted) = parse_pasted_share_entry(&raw_url) {
+            source = pasted.url;
+            if code.is_empty() {
+                code = pasted.extraction_code;
+            }
+        }
+        if name.is_empty() || source.is_empty() {
+            self.set_status_hint(&crate::tr!("软件名称和下载链接均不能为空。"));
+            return;
+        }
+        let target_cat = {
+            let sel = SendMessageW(self.sw_cat_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+            usize::try_from(sel)
+                .ok()
+                .filter(|&i| i < self.catalog.software_categories.len())
+                .unwrap_or(self.selected_cat)
+        };
+        let cat_name = self.catalog.software_categories[target_cat].name.clone();
+        let deploy_idx = SendMessageW(self.sw_strategy_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0))
+            .0
+            .max(0) as usize;
+        let deploy_kind = deploy_kind_from_combo_index(deploy_idx);
+        let silent = read_window_text(self.sw_silent_edit).trim().to_string();
+        let shortcut_target_rel = read_window_text(self.sw_filename_edit).trim().to_string();
+        let create_desktop = get_check(self.sw_desktop_chk);
+        let create_start_menu = get_check(self.sw_start_menu_chk);
+
+        let existing = self
+            .selected_sw
+            .and_then(|i| {
+                self.catalog
+                    .software_categories
+                    .get(self.selected_cat)
+                    .and_then(|c| c.items.get(i))
+            })
+            .cloned();
+
+        let entry = UserSoftwareEntry {
+            id: existing.as_ref().map(|e| e.id.clone()).unwrap_or_default(),
+            name: name.clone(),
+            category: cat_name,
+            url: source,
+            extraction_code: code,
+            deploy_kind,
+            custom_silent_args: silent,
+            shortcut_target_rel,
+            create_desktop_shortcut: create_desktop,
+            create_start_menu_shortcut: create_start_menu,
+            file_size_hint: existing.map(|e| e.file_size_hint).unwrap_or_default(),
+        };
+
+        if let Some(old_idx) = self.selected_sw {
+            if target_cat == self.selected_cat {
+                if let Some(cat) = self.catalog.software_categories.get_mut(self.selected_cat) {
+                    if old_idx < cat.items.len() {
+                        cat.items[old_idx] = entry;
+                    }
+                }
+            } else {
+                if let Some(old_cat) = self.catalog.software_categories.get_mut(self.selected_cat) {
+                    if old_idx < old_cat.items.len() {
+                        old_cat.items.remove(old_idx);
+                    }
+                }
+                self.catalog.software_categories[target_cat]
+                    .items
+                    .push(entry);
+                self.selected_cat = target_cat;
+                self.selected_sw =
+                    Some(self.catalog.software_categories[target_cat].items.len() - 1);
+            }
+        } else {
+            self.catalog.software_categories[target_cat]
+                .items
+                .push(entry);
+            self.selected_cat = target_cat;
+            self.selected_sw = Some(self.catalog.software_categories[target_cat].items.len() - 1);
+        }
+        self.catalog.normalize();
+        self.refresh_cat_list();
+        self.refresh_sw_list();
+        self.set_status_hint(&crate::tr!(
+            "已保存软件“{}”（记得点“保存全部配置”落盘）。",
+            name
+        ));
+    }
+
+    unsafe fn confirm_batch_import(&mut self) {
+        let text = read_window_text(self.batch_text);
+        let parsed = parse_batch_share_entries(&text);
+        if parsed.is_empty() {
+            self.set_status_hint(&crate::tr!("未在文本框中识别到有效分享链接。"));
+            return;
+        }
+        let Some(cat) = self.catalog.software_categories.get_mut(self.selected_cat) else {
+            return;
+        };
+        let cat_name = cat.name.clone();
+        let loc = self.catalog.location.clone();
+        let mut added = 0usize;
+        for (idx, item) in parsed.into_iter().enumerate() {
+            let name = if item.name.trim().is_empty() {
+                format!("蓝奏软件 {}", cat.items.len() + idx + 1)
+            } else {
+                item.name.trim().to_string()
+            };
+            cat.items.push(UserSoftwareEntry {
+                id: String::new(),
+                name,
+                category: cat_name.clone(),
+                url: item.url,
+                extraction_code: item.extraction_code,
+                deploy_kind: CustomDeployKind::SmartAuto,
+                custom_silent_args: String::new(),
+                shortcut_target_rel: String::new(),
+                create_desktop_shortcut: true,
+                create_start_menu_shortcut: false,
+                file_size_hint: String::new(),
+            });
+            added += 1;
+        }
+        let _ = loc;
+        self.catalog.normalize();
+        self.batch_mode = false;
+        self.refresh_cat_list();
+        self.refresh_sw_list();
+        self.update_visibility();
+        self.layout();
+        self.set_status_hint(&crate::tr!(
+            "已批量导入 {} 个软件到分类“{}”。",
+            added,
+            cat_name
+        ));
+    }
+
+    unsafe fn save_current_system_item(&mut self) {
+        let display_name = read_window_text(self.sys_name_edit).trim().to_string();
+        let os_tag = read_window_text(self.sys_tag_edit).trim().to_string();
+        let raw_url = read_window_text(self.sys_url_edit);
+        let mut url = raw_url.trim().to_string();
+        let mut code = read_window_text(self.sys_code_edit).trim().to_string();
+        if let Some(pasted) = parse_pasted_share_entry(&raw_url) {
+            url = pasted.url;
+            if code.is_empty() {
+                code = pasted.extraction_code;
+            }
+        }
+        let filename = read_window_text(self.sys_filename_edit).trim().to_string();
+        let sha256 = read_window_text(self.sys_sha256_edit)
+            .trim()
+            .to_ascii_lowercase();
+        if display_name.is_empty() || url.is_empty() {
+            self.set_status_hint(&crate::tr!("镜像名称与下载链接不能为空。"));
+            return;
+        }
+        if !sha256.is_empty()
+            && (sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.set_status_hint(&crate::tr!(
+                "SHA-256 格式无效（需为 64 位十六进制或留空）。"
+            ));
+            return;
+        }
+        let entry = CustomSystemImageEntry {
+            id: self
+                .selected_sys
+                .and_then(|i| self.catalog.custom_systems.get(i))
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+            display_name: display_name.clone(),
+            os_tag,
+            download_url: url,
+            extraction_code: code,
+            filename,
+            sha256,
+            description: String::new(),
+            enabled: true,
+        };
+        if let Some(idx) = self.selected_sys {
+            if idx < self.catalog.custom_systems.len() {
+                self.catalog.custom_systems[idx] = entry;
+            }
+        } else {
+            self.catalog.custom_systems.push(entry);
+            self.selected_sys = Some(self.catalog.custom_systems.len() - 1);
+        }
+        self.catalog.normalize();
+        self.refresh_sys_list();
+        self.set_status_hint(&crate::tr!("已保存自定义镜像“{}”。", display_name));
     }
 
     pub unsafe fn poll_async(&mut self) {
         let Some(rx) = &self.async_rx else {
             return;
         };
-        let msg = match rx.try_recv() {
-            Ok(msg) => msg,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.async_rx = None;
-                let _ = EnableWindow(self.btn_test_link, true);
-                let _ = EnableWindow(self.btn_fetch_folder, true);
-                return;
-            }
+        let Ok(msg) = rx.try_recv() else {
+            return;
         };
         self.async_rx = None;
-        let _ = EnableWindow(self.btn_test_link, true);
-        let _ = EnableWindow(self.btn_fetch_folder, true);
-
         match msg {
             SwmAsyncResult::TestLink {
+                target,
                 ok,
                 message,
                 resolved_name,
-                file_size,
+                file_size: _,
             } => {
-                self.set_status(&message);
+                self.set_status_hint(&message);
                 if ok {
-                    if let Some(name_suggestion) = resolved_name {
-                        if read_text(self.name_edit).trim().is_empty() {
-                            let stem = name_suggestion
-                                .rsplit_once('.')
-                                .map(|(s, _)| s)
-                                .unwrap_or(&name_suggestion);
-                            set_text(self.name_edit, stem);
-                        }
-                    }
-                    if let Some(sz) = file_size {
-                        if let Some(idx) = self.selected_index {
-                            if let Some(item) = self.items.get_mut(idx) {
-                                item.file_size_hint = sz;
+                    if let Some(fname) = resolved_name {
+                        match target {
+                            AsyncTarget::SoftwareLink => {
+                                if read_window_text(self.sw_name_edit).trim().is_empty() {
+                                    let clean = std::path::Path::new(&fname)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&fname);
+                                    set_window_text(self.sw_name_edit, clean);
+                                }
+                            }
+                            AsyncTarget::SystemLink => {
+                                if read_window_text(self.sys_filename_edit).trim().is_empty() {
+                                    set_window_text(self.sys_filename_edit, &fname);
+                                }
+                                if read_window_text(self.sys_name_edit).trim().is_empty() {
+                                    let clean = std::path::Path::new(&fname)
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&fname);
+                                    set_window_text(self.sys_name_edit, clean);
+                                }
                             }
                         }
                     }
@@ -577,1002 +1786,960 @@ impl NativeSoftwareManagerDialog {
                 result,
                 extraction_code,
             } => match result {
-                Ok(folder_items) => {
-                    if folder_items.is_empty() {
-                        self.set_status("该蓝奏云文件夹内暂无文件，或提取码为空/不正确。");
-                        return;
-                    }
-                    let count = folder_items.len();
-                    let mut current_text = read_text(self.batch_text_edit);
-                    if !current_text.trim().is_empty() && !current_text.ends_with('\n') {
-                        current_text.push_str("\r\n");
-                    }
-                    for item in folder_items {
-                        let clean_name = item
-                            .name
-                            .rsplit_once('.')
-                            .map(|(s, _)| s)
-                            .unwrap_or(&item.name);
-                        if extraction_code.trim().is_empty() {
-                            current_text
-                                .push_str(&format!("{clean_name} | {}\r\n", item.share_url));
-                        } else {
-                            current_text.push_str(&format!(
-                                "{clean_name} | {} | {}\r\n",
-                                item.share_url,
-                                extraction_code.trim()
-                            ));
-                        }
-                    }
-                    set_text(self.batch_text_edit, &current_text);
-                    self.set_status(&format!(
-                        "已从蓝奏云文件夹读取 {count} 个软件到下方文本框，请核对后点“确认批量加入列表”。"
+                Ok(items) if !items.is_empty() => {
+                    let lines: Vec<String> = items
+                        .iter()
+                        .map(|it| {
+                            if extraction_code.is_empty() {
+                                format!("{}|{}", it.name, it.share_url)
+                            } else {
+                                format!("{}|{}|{}", it.name, it.share_url, extraction_code)
+                            }
+                        })
+                        .collect();
+                    set_window_text(self.batch_text, &lines.join("\r\n"));
+                    self.set_status_hint(&crate::tr!(
+                        "已读取 {} 个蓝奏文件，请点击“导入到当前分类”。",
+                        items.len()
                     ));
                 }
-                Err(err) => {
-                    self.set_status(&format!("读取蓝奏云文件夹失败：{err}"));
-                }
+                Ok(_) => self.set_status_hint(&crate::tr!("该蓝奏文件夹内没有找到文件。")),
+                Err(error) => self.set_status_hint(&crate::tr!("读取蓝奏文件夹失败：{}", error)),
             },
-        }
-    }
-
-    pub unsafe fn handle_list_selection_changed(&mut self) {
-        if self.list_update_guard.get() {
-            return;
-        }
-        let sel = SendMessageW(
-            self.list,
-            LVM_GETNEXTITEM,
-            WPARAM(usize::MAX),
-            LPARAM(LVNI_SELECTED),
-        )
-        .0;
-        let Ok(idx) = usize::try_from(sel) else {
-            return;
-        };
-        if idx < self.items.len() {
-            self.selected_index = Some(idx);
-            self.load_item_into_editor(idx);
-        }
-    }
-
-    pub unsafe fn handle_command(&mut self, owner: HWND, command_id: u16) {
-        match command_id {
-            ID_SWM_NEW => {
-                self.batch_mode = false;
-                self.sync_mode_visibility();
-                self.selected_index = None;
-                self.clear_editor();
-                self.set_status(
-                    "已切换为新建条目，请填写软件名与蓝奏云/直链后点击“保存 / 添加到列表”。",
-                );
-            }
-            ID_SWM_DELETE => {
-                let Some(idx) = self.selected_index else {
-                    self.set_status("请先在左侧列表选中要删除的软件。");
-                    return;
-                };
-                if idx < self.items.len() {
-                    let removed = self.items.remove(idx);
-                    self.selected_index = if self.items.is_empty() {
-                        None
-                    } else {
-                        Some(idx.min(self.items.len() - 1))
-                    };
-                    self.populate_list();
-                    if let Some(new_idx) = self.selected_index {
-                        self.load_item_into_editor(new_idx);
-                    } else {
-                        self.clear_editor();
-                    }
-                    self.set_status(&format!(
-                        "已移除「{}」，点击底部“确定”保存变更。",
-                        removed.name
-                    ));
-                }
-            }
-            ID_SWM_TOGGLE_BATCH => {
-                self.batch_mode = !self.batch_mode;
-                self.sync_mode_visibility();
-                if self.batch_mode {
-                    self.set_status("可读取整个蓝奏云文件夹，或每行一条粘贴“名称 链接 提取码”。");
-                }
-            }
-            ID_SWM_CANCEL_BATCH => {
-                self.batch_mode = false;
-                self.sync_mode_visibility();
-            }
-            ID_SWM_OPEN_LOCAL_DIR => match ensure_executable_custom_apps_dirs() {
-                Ok(root) => {
-                    let verb = wide("open");
-                    let target = wide(&root);
-                    let _ = ShellExecuteW(
-                        owner,
-                        PCWSTR(verb.as_ptr()),
-                        PCWSTR(target.as_ptr()),
-                        PCWSTR::null(),
-                        PCWSTR::null(),
-                        SW_SHOWNORMAL,
-                    );
-                    self.set_status(&format!("已打开本地目录：{}", root.display()));
-                }
-                Err(e) => self.set_status(&format!("打开 custom_apps 目录失败：{e:#}")),
-            },
-            ID_SWM_TEST_LINK => {
-                self.auto_split_pasted_url_field();
-                let raw_url = read_text(self.url_edit).trim().to_owned();
-                let code = read_text(self.code_edit).trim().to_owned();
-                if raw_url.is_empty() {
-                    self.set_status("请先填写蓝奏云分享链接或下载直链。");
-                    return;
-                }
-                if is_lanzou_folder_url(&raw_url) {
-                    self.batch_mode = true;
-                    self.sync_mode_visibility();
-                    set_text(self.batch_folder_url_edit, &raw_url);
-                    set_text(self.batch_folder_code_edit, &code);
-                    self.set_status(
-                        "检测到蓝奏云文件夹链接，已切换到批量导入区，请点击“读取文件夹”。",
-                    );
-                    return;
-                }
-                if !is_lanzou_url(&raw_url) {
-                    match validate_download_url(&raw_url, true) {
-                        Ok(_) => self.set_status(
-                            "✓ 这是有效直链格式（下载时将直接通过 aria2 多线程拉取）。",
-                        ),
-                        Err(e) => self.set_status(&format!("链接格式有误：{e}")),
-                    }
-                    return;
-                }
-                #[cfg(feature = "non-elevated-tests")]
-                {
-                    self.set_status("开发测试构建不发起外部蓝奏云网络请求。");
-                }
-                #[cfg(not(feature = "non-elevated-tests"))]
-                {
-                    let (tx, rx) = mpsc::channel();
-                    self.async_rx = Some(rx);
-                    let _ = EnableWindow(self.btn_test_link, false);
-                    self.set_status("正在实时解析蓝奏云直链，请稍候...");
-                    std::thread::spawn(move || {
-                        let res =
-                            match crate::download::lanzou::resolve_lanzou_share(&raw_url, &code) {
-                                Ok(info) => SwmAsyncResult::TestLink {
-                                    ok: true,
-                                    message: format!(
-                                        "✓ 解析成功：{}{}（下载时自动用 aria2 多线程加速）",
-                                        info.filename,
-                                        info.file_size
-                                            .as_deref()
-                                            .map(|s| format!(" · {s}"))
-                                            .unwrap_or_default()
-                                    ),
-                                    resolved_name: Some(info.filename),
-                                    file_size: info.file_size,
-                                },
-                                Err(err) => SwmAsyncResult::TestLink {
-                                    ok: false,
-                                    message: format!("✗ 解析失败：{err:#}"),
-                                    resolved_name: None,
-                                    file_size: None,
-                                },
-                            };
-                        let _ = tx.send(res);
-                    });
-                }
-            }
-            ID_SWM_FETCH_FOLDER => {
-                let raw = read_text(self.batch_folder_url_edit).trim().to_owned();
-                let mut code = read_text(self.batch_folder_code_edit).trim().to_owned();
-                let folder_url = if let Some(parsed) = parse_pasted_share_entry(&raw) {
-                    if code.is_empty() && !parsed.extraction_code.is_empty() {
-                        code = parsed.extraction_code.clone();
-                        set_text(self.batch_folder_code_edit, &code);
-                    }
-                    set_text(self.batch_folder_url_edit, &parsed.url);
-                    parsed.url
-                } else {
-                    raw
-                };
-                if !is_lanzou_url(&folder_url) {
-                    self.set_status("请输入有效的蓝奏云文件夹分享链接。");
-                    return;
-                }
-                #[cfg(feature = "non-elevated-tests")]
-                {
-                    let _ = code;
-                    self.set_status("开发测试构建不发起外部蓝奏云网络请求。");
-                }
-                #[cfg(not(feature = "non-elevated-tests"))]
-                {
-                    let (tx, rx) = mpsc::channel();
-                    self.async_rx = Some(rx);
-                    let _ = EnableWindow(self.btn_fetch_folder, false);
-                    self.set_status("正在读取蓝奏云文件夹列表...");
-                    let code_for_result = code.clone();
-                    std::thread::spawn(move || {
-                        let result = crate::download::lanzou::resolve_lanzou_folder_items(
-                            &folder_url,
-                            &code,
-                        )
-                        .map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(SwmAsyncResult::FetchFolder {
-                            result,
-                            extraction_code: code_for_result,
-                        });
-                    });
-                }
-            }
-            ID_SWM_CONFIRM_BATCH => {
-                let text = read_text(self.batch_text_edit);
-                let parsed = parse_batch_share_entries(&text);
-                if parsed.is_empty() {
-                    self.set_status("未能从文本中识别出任何 http/https 链接，请检查格式。");
-                    return;
-                }
-                let mut added = 0usize;
-                for item in parsed {
-                    if validate_download_url(&item.url, true).is_err() {
-                        continue;
-                    }
-                    let fallback_name = if item.name.is_empty() {
-                        infer_name_from_url(&item.url)
-                    } else {
-                        item.name
-                    };
-                    self.items.push(UserSoftwareEntry {
-                        id: String::new(),
-                        name: fallback_name,
-                        category: "我的装机软件".to_owned(),
-                        url: item.url,
-                        extraction_code: item.extraction_code,
-                        deploy_kind: CustomDeployKind::SmartAuto,
-                        custom_silent_args: String::new(),
-                        shortcut_target_rel: String::new(),
-                        create_desktop_shortcut: true,
-                        create_start_menu_shortcut: true,
-                        file_size_hint: String::new(),
-                    });
-                    added += 1;
-                }
-                self.batch_mode = false;
-                self.sync_mode_visibility();
-                if !self.items.is_empty() {
-                    self.selected_index = Some(self.items.len() - 1);
-                }
-                self.populate_list();
-                if let Some(idx) = self.selected_index {
-                    self.load_item_into_editor(idx);
-                }
-                self.set_status(&format!(
-                    "✓ 已批量加入 {added} 个软件到左侧列表！请点击底部“确定”保存全部配置。"
-                ));
-            }
-            ID_SWM_SAVE_ITEM => {
-                self.auto_split_pasted_url_field();
-                let name = read_text(self.name_edit).trim().to_owned();
-                let url = read_text(self.url_edit).trim().to_owned();
-                let code = read_text(self.code_edit).trim().to_owned();
-                let category = {
-                    let raw = read_text(self.category_edit).trim().to_owned();
-                    if raw.is_empty() {
-                        "我的装机软件".to_owned()
-                    } else {
-                        raw
-                    }
-                };
-                if url.is_empty() {
-                    self.set_status("请填写下载链接（支持蓝奏云或 HTTP/HTTPS 直链）。");
-                    return;
-                }
-                if let Err(e) = validate_download_url(&url, true) {
-                    self.set_status(&format!("链接格式无效：{e}"));
-                    return;
-                }
-                if is_lanzou_folder_url(&url) {
-                    self.set_status(
-                        "这是蓝奏云文件夹链接，请点左侧“批量 / 文件夹导入”读取全部文件。",
-                    );
-                    return;
-                }
-                let final_name = if name.is_empty() {
-                    infer_name_from_url(&url)
-                } else {
-                    name
-                };
-                let deploy_kind =
-                    match SendMessageW(self.strategy_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 {
-                        1 => CustomDeployKind::Installer,
-                        2 => CustomDeployKind::ArchivePortable,
-                        3 => CustomDeployKind::SingleExePortable,
-                        _ => CustomDeployKind::SmartAuto,
-                    };
-                let entry = UserSoftwareEntry {
-                    id: self
-                        .selected_index
-                        .and_then(|i| self.items.get(i))
-                        .map(|existing| existing.id.clone())
-                        .unwrap_or_default(),
-                    name: final_name.clone(),
-                    category,
-                    url,
-                    extraction_code: code,
-                    deploy_kind,
-                    custom_silent_args: read_text(self.silent_args_edit).trim().to_owned(),
-                    shortcut_target_rel: String::new(),
-                    create_desktop_shortcut: is_checkbox(self.desktop_chk),
-                    create_start_menu_shortcut: is_checkbox(self.start_menu_chk),
-                    file_size_hint: self
-                        .selected_index
-                        .and_then(|i| self.items.get(i))
-                        .map(|existing| existing.file_size_hint.clone())
-                        .unwrap_or_default(),
-                };
-                if let Some(idx) = self.selected_index.filter(|i| *i < self.items.len()) {
-                    self.items[idx] = entry;
-                } else {
-                    self.items.push(entry);
-                    self.selected_index = Some(self.items.len() - 1);
-                }
-                self.populate_list();
-                self.set_status(&format!(
-                    "✓ 已更新「{}」，可继续配置下一款或点底部“确定”保存。",
-                    final_name
-                ));
-            }
-            ID_SWM_LOC_D | ID_SWM_LOC_C | ID_SWM_LOC_CUSTOM => {
-                self.sync_location_enable();
-            }
-            ID_SWM_LOC_BROWSE => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    set_radio(self.location_d, false);
-                    set_radio(self.location_c, false);
-                    set_radio(self.location_custom, true);
-                    set_text(self.location_edit, &path.to_string_lossy());
-                    self.sync_location_enable();
-                }
-            }
-            _ => {}
         }
     }
 
     pub unsafe fn take_intent(&mut self) -> Option<SoftwareManagerIntent> {
-        let result = self.shell.take_result()?;
-        match result {
+        match self.shell.take_result()? {
             DialogResult::Primary => {
-                let location = self.current_location_config();
-                if let Err(err) = location.validate() {
-                    self.set_status(&format!("安装目录配置无效：{err}"));
+                self.sync_location_enablement();
+                if let Err(error) = self.catalog.location.validate() {
+                    self.switch_tab(ConsoleTab::SettingsAndPassword);
+                    self.set_status_hint(&crate::tr!("自定义安装路径无效：{}", error));
                     return None;
                 }
+                self.catalog.normalize();
+                self.shell.hide_modeless();
                 Some(SoftwareManagerIntent::Apply {
-                    sources: UserSoftwareSourcesConfig {
-                        include_official_source: is_checkbox(self.include_official_chk),
-                        items: self.items.clone(),
-                    },
-                    location,
+                    catalog: self.catalog.clone(),
                 })
             }
             DialogResult::Secondary | DialogResult::Cancel => Some(SoftwareManagerIntent::Close),
         }
     }
 
-    unsafe fn auto_split_pasted_url_field(&self) {
-        let raw = read_text(self.url_edit);
-        if let Some(parsed) = parse_pasted_share_entry(&raw) {
-            if parsed.url != raw.trim() {
-                set_text(self.url_edit, &parsed.url);
-            }
-            if read_text(self.code_edit).trim().is_empty() && !parsed.extraction_code.is_empty() {
-                set_text(self.code_edit, &parsed.extraction_code);
-            }
-            if read_text(self.name_edit).trim().is_empty() && !parsed.name.is_empty() {
-                set_text(self.name_edit, &parsed.name);
-            }
-        }
-    }
+    unsafe fn update_visibility(&self) {
+        let is_sw = self.active_tab == ConsoleTab::SoftwareCatalog;
+        let is_sys = self.active_tab == ConsoleTab::CustomSystems;
+        let is_set = self.active_tab == ConsoleTab::SettingsAndPassword;
 
-    unsafe fn init_location(&self, initial: &SoftwareInstallLocationConfig) {
-        set_radio(
-            self.location_d,
-            initial.preference == InstallDrivePreference::PreferDDrive,
-        );
-        set_radio(
-            self.location_c,
-            initial.preference == InstallDrivePreference::ForceCDrive,
-        );
-        set_radio(
-            self.location_custom,
-            initial.preference == InstallDrivePreference::CustomPath,
-        );
-        self.sync_location_enable();
-    }
-
-    unsafe fn sync_location_enable(&self) {
-        let _ = EnableWindow(self.location_edit, is_radio(self.location_custom));
-    }
-
-    unsafe fn current_location_config(&self) -> SoftwareInstallLocationConfig {
-        let preference = if is_radio(self.location_c) {
-            InstallDrivePreference::ForceCDrive
-        } else if is_radio(self.location_custom) {
-            InstallDrivePreference::CustomPath
-        } else {
-            InstallDrivePreference::PreferDDrive
-        };
-        SoftwareInstallLocationConfig {
-            preference,
-            custom_directory: read_text(self.location_edit).trim().to_owned(),
-        }
-    }
-
-    unsafe fn clear_editor(&self) {
-        set_text(self.name_edit, "");
-        set_text(self.category_edit, &crate::tr!("我的装机软件"));
-        set_text(self.url_edit, "");
-        set_text(self.code_edit, "");
-        let _ = SendMessageW(self.strategy_combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-        set_text(self.silent_args_edit, "");
-        set_checkbox(self.desktop_chk, true);
-        set_checkbox(self.start_menu_chk, true);
-    }
-
-    unsafe fn load_item_into_editor(&self, index: usize) {
-        let Some(item) = self.items.get(index) else {
-            return;
-        };
-        set_text(self.name_edit, &item.name);
-        set_text(
-            self.category_edit,
-            if item.category.trim().is_empty() {
-                "我的装机软件"
-            } else {
-                item.category.trim()
-            },
-        );
-        set_text(self.url_edit, &item.url);
-        set_text(self.code_edit, &item.extraction_code);
-        let combo_idx = match item.deploy_kind {
-            CustomDeployKind::SmartAuto => 0,
-            CustomDeployKind::Installer => 1,
-            CustomDeployKind::ArchivePortable => 2,
-            CustomDeployKind::SingleExePortable | CustomDeployKind::FolderPortable => 3,
-        };
-        let _ = SendMessageW(
-            self.strategy_combo,
-            CB_SETCURSEL,
-            WPARAM(combo_idx),
-            LPARAM(0),
-        );
-        set_text(self.silent_args_edit, &item.custom_silent_args);
-        set_checkbox(self.desktop_chk, item.create_desktop_shortcut);
-        set_checkbox(self.start_menu_chk, item.create_start_menu_shortcut);
-    }
-
-    unsafe fn populate_list(&self) {
-        self.list_update_guard.set(true);
-        let _ = SendMessageW(self.list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-        for (row, item) in self.items.iter().enumerate() {
-            let source_label = if is_lanzou_url(&item.url) {
-                if item.extraction_code.trim().is_empty() {
-                    "蓝奏云"
-                } else {
-                    "蓝奏云(密码)"
-                }
-            } else {
-                "直链"
-            };
-            let kind_label = match item.deploy_kind {
-                CustomDeployKind::SmartAuto => "智能识别",
-                CustomDeployKind::Installer => "安装包",
-                CustomDeployKind::ArchivePortable => "压缩便携",
-                CustomDeployKind::SingleExePortable => "单文件",
-                CustomDeployKind::FolderPortable => "目录便携",
-            };
-            insert_row(self.list, row as i32, &item.name);
-            set_subitem(
-                self.list,
-                row as i32,
-                1,
-                if item.category.trim().is_empty() {
-                    "我的装机软件"
-                } else {
-                    item.category.trim()
-                },
-            );
-            set_subitem(self.list, row as i32, 2, source_label);
-            set_subitem(self.list, row as i32, 3, kind_label);
-        }
-        if let Some(sel) = self.selected_index.filter(|i| *i < self.items.len()) {
-            select_list_row(self.list, sel);
-        }
-        self.list_update_guard.set(false);
-    }
-
-    unsafe fn sync_mode_visibility(&self) {
-        let single_cmd = if self.batch_mode { SW_HIDE } else { SW_SHOW };
-        let batch_cmd = if self.batch_mode { SW_SHOW } else { SW_HIDE };
         for hwnd in [
-            self.lbl_name,
-            self.name_edit,
-            self.lbl_category,
-            self.category_edit,
-            self.lbl_url,
-            self.url_edit,
-            self.btn_test_link,
-            self.lbl_code,
-            self.code_edit,
-            self.lbl_strategy,
-            self.strategy_combo,
-            self.lbl_silent,
-            self.silent_args_edit,
-            self.desktop_chk,
-            self.start_menu_chk,
-            self.btn_save_item,
+            self.lbl_cat_title,
+            self.cat_list,
+            self.cat_name_edit,
+            self.btn_cat_add,
+            self.btn_cat_rename,
+            self.btn_cat_delete,
+            self.btn_cat_up,
+            self.btn_cat_down,
+            self.lbl_sw_search,
+            self.sw_search_edit,
+            self.sw_list,
+            self.btn_sw_new,
+            self.btn_sw_delete,
+            self.btn_sw_up,
+            self.btn_sw_down,
+            self.btn_sw_batch,
         ] {
-            let _ = ShowWindow(hwnd, single_cmd);
+            let _ = ShowWindow(hwnd, if is_sw { SW_SHOW } else { SW_HIDE });
+        }
+
+        let show_single = is_sw && !self.batch_mode;
+        let show_batch = is_sw && self.batch_mode;
+        for hwnd in [
+            self.lbl_sw_name,
+            self.sw_name_edit,
+            self.lbl_sw_cat,
+            self.sw_cat_combo,
+            self.lbl_sw_url,
+            self.sw_url_edit,
+            self.btn_sw_test_link,
+            self.lbl_sw_code,
+            self.sw_code_edit,
+            self.lbl_sw_filename,
+            self.sw_filename_edit,
+            self.lbl_sw_strategy,
+            self.sw_strategy_combo,
+            self.lbl_sw_silent,
+            self.sw_silent_edit,
+            self.sw_desktop_chk,
+            self.sw_start_menu_chk,
+            self.btn_sw_save_item,
+        ] {
+            let _ = ShowWindow(hwnd, if show_single { SW_SHOW } else { SW_HIDE });
         }
         for hwnd in [
-            self.lbl_folder_url,
-            self.batch_folder_url_edit,
-            self.lbl_folder_code,
-            self.batch_folder_code_edit,
+            self.lbl_batch_folder,
+            self.batch_folder_url,
+            self.lbl_batch_code,
+            self.batch_folder_code,
             self.btn_fetch_folder,
-            self.lbl_batch_text,
-            self.batch_text_edit,
+            self.lbl_batch_hint,
+            self.batch_text,
             self.btn_confirm_batch,
             self.btn_cancel_batch,
         ] {
-            let _ = ShowWindow(hwnd, batch_cmd);
+            let _ = ShowWindow(hwnd, if show_batch { SW_SHOW } else { SW_HIDE });
         }
-    }
 
-    unsafe fn set_status(&self, msg: &str) {
-        set_text(self.status_label, msg);
-    }
-
-    unsafe fn apply_theme(&self) {
-        let palette = self.shell.palette();
-        let _ = apply_list_view_theme(self.list, palette);
-        for ctrl in [
-            self.btn_new,
-            self.btn_delete,
-            self.btn_toggle_batch,
-            self.btn_open_local,
-            self.btn_test_link,
-            self.btn_save_item,
-            self.btn_fetch_folder,
-            self.btn_confirm_batch,
-            self.btn_cancel_batch,
-            self.location_browse,
-            self.desktop_chk,
-            self.start_menu_chk,
-            self.include_official_chk,
-            self.location_d,
-            self.location_c,
-            self.location_custom,
+        for hwnd in [
+            self.lbl_sys_search,
+            self.sys_search_edit,
+            self.sys_list,
+            self.btn_sys_new,
+            self.btn_sys_delete,
+            self.btn_sys_up,
+            self.btn_sys_down,
+            self.lbl_sys_name,
+            self.sys_name_edit,
+            self.lbl_sys_tag,
+            self.sys_tag_edit,
+            self.lbl_sys_url,
+            self.sys_url_edit,
+            self.btn_sys_test_link,
+            self.lbl_sys_code,
+            self.sys_code_edit,
+            self.lbl_sys_filename,
+            self.sys_filename_edit,
+            self.lbl_sys_sha256,
+            self.sys_sha256_edit,
+            self.btn_sys_save_item,
         ] {
-            apply_control_theme(ctrl, palette, NativeControlKind::General);
+            let _ = ShowWindow(hwnd, if is_sys { SW_SHOW } else { SW_HIDE });
         }
-        for edit in [
-            self.name_edit,
-            self.category_edit,
-            self.url_edit,
-            self.code_edit,
-            self.silent_args_edit,
-            self.batch_folder_url_edit,
-            self.batch_folder_code_edit,
-            self.batch_text_edit,
-            self.location_edit,
+
+        for hwnd in [
+            self.lbl_loc_title,
+            self.loc_d,
+            self.loc_c,
+            self.loc_custom,
+            self.loc_edit,
+            self.btn_loc_browse,
+            self.btn_open_local_dir,
+            self.lbl_pwd_title,
+            self.lbl_old_pwd,
+            self.old_pwd_edit,
+            self.lbl_new_pwd,
+            self.new_pwd_edit,
+            self.lbl_confirm_pwd,
+            self.confirm_pwd_edit,
+            self.btn_change_pwd,
         ] {
-            apply_control_theme(edit, palette, NativeControlKind::Field);
+            let _ = ShowWindow(hwnd, if is_set { SW_SHOW } else { SW_HIDE });
         }
-        apply_control_theme(self.strategy_combo, palette, NativeControlKind::Field);
     }
 
-    unsafe fn layout(&self) {
-        let parent = self.shell.content();
-        let mut rect = RECT::default();
-        let _ = GetClientRect(parent, &mut rect);
+    pub unsafe fn layout(&self) {
         let dpi = GetDpiForWindow(self.shell.hwnd()).max(96);
-        let metrics = LayoutMetrics::for_dpi(dpi);
+        let m = LayoutMetrics::for_dpi(dpi);
+        let mut rect = RECT::default();
+        let _ = GetClientRect(self.shell.content(), &mut rect);
         let width = rect.right.max(0);
         let height = rect.bottom.max(0);
         let gap = scale(8, dpi);
-        let btn_h = metrics.button_height;
-        let edit_h = metrics.field_height.max(scale(26, dpi));
-        let lbl_h = scale(20, dpi);
-        let chk_h = scale(24, dpi);
+        let btn_h = m.button_height;
+        let field_h = m.field_height.max(scale(26, dpi));
 
-        // Bottom global strip (include official + D:/C:/Custom location)
-        let bottom_block_h = chk_h + gap + chk_h + gap + edit_h.max(btn_h);
-        let body_h = (height - bottom_block_h - gap * 2).max(scale(200, dpi));
+        // 顶部三标签栏
+        let tab_w = ((width - gap * 2) / 3).max(80);
+        let _ = MoveWindow(self.tab_sw, 0, 0, tab_w, btn_h, true);
+        let _ = MoveWindow(self.tab_sys, tab_w + gap, 0, tab_w, btn_h, true);
+        let _ = MoveWindow(self.tab_settings, (tab_w + gap) * 2, 0, tab_w, btn_h, true);
 
-        let global_y = body_h + gap;
-        let _ = MoveWindow(self.include_official_chk, 0, global_y, width, chk_h, true);
-        let loc_r1_y = global_y + chk_h + gap;
-        let half_w = (width - gap) / 2;
-        let _ = MoveWindow(
-            self.location_d,
-            0,
-            loc_r1_y,
-            half_w + scale(60, dpi),
-            chk_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.location_c,
-            half_w + scale(60, dpi) + gap,
-            loc_r1_y,
-            (width - half_w - scale(60, dpi) - gap).max(80),
-            chk_h,
-            true,
-        );
-        let loc_r2_y = loc_r1_y + chk_h + gap;
-        let custom_w = scale(104, dpi);
-        let browse_w = scale(80, dpi);
-        let _ = MoveWindow(self.location_custom, 0, loc_r2_y + 2, custom_w, chk_h, true);
-        let _ = MoveWindow(
-            self.location_edit,
-            custom_w + gap,
-            loc_r2_y,
-            (width - custom_w - browse_w - gap * 2).max(100),
-            edit_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.location_browse,
-            width - browse_w,
-            loc_r2_y,
-            browse_w,
-            btn_h,
-            true,
-        );
+        let body_y = btn_h + gap;
+        let body_h = (height - body_y).max(200);
 
-        // Left pane: list + 2x2 action buttons
-        let left_w = ((width * 43) / 100).max(scale(260, dpi));
-        let left_btns_h = btn_h * 2 + gap;
-        let list_h = (body_h - left_btns_h - gap).max(scale(120, dpi));
-        let _ = MoveWindow(self.list, 0, 0, left_w, list_h, true);
-        layout_list_columns(self.list, left_w, dpi);
+        match self.active_tab {
+            ConsoleTab::SoftwareCatalog => {
+                // 三列：左(分类 ~195)、中(软件列表 ~255)、右(编辑区)
+                let cat_w = scale(195, dpi);
+                let sw_w = scale(255, dpi);
+                let edit_x = cat_w + gap + sw_w + gap;
+                let edit_w = (width - edit_x).max(200);
 
-        let col_btn_w = ((left_w - gap) / 2).max(scale(90, dpi));
-        let r1_y = list_h + gap;
-        let r2_y = r1_y + btn_h + gap;
-        let _ = MoveWindow(self.btn_new, 0, r1_y, col_btn_w, btn_h, true);
-        let _ = MoveWindow(
-            self.btn_delete,
-            col_btn_w + gap,
-            r1_y,
-            left_w - col_btn_w - gap,
-            btn_h,
-            true,
-        );
-        let _ = MoveWindow(self.btn_toggle_batch, 0, r2_y, col_btn_w, btn_h, true);
-        let _ = MoveWindow(
-            self.btn_open_local,
-            col_btn_w + gap,
-            r2_y,
-            left_w - col_btn_w - gap,
-            btn_h,
-            true,
-        );
+                // 左列分类
+                let _ = MoveWindow(self.lbl_cat_title, 0, body_y, cat_w, scale(20, dpi), true);
+                let cat_list_y = body_y + scale(22, dpi);
+                let cat_list_h =
+                    (body_h - scale(22, dpi) - field_h - gap - btn_h - gap - btn_h - gap).max(120);
+                let _ = MoveWindow(self.cat_list, 0, cat_list_y, cat_w, cat_list_h, true);
+                let _ = SendMessageW(
+                    self.cat_list,
+                    LVM_SETCOLUMNWIDTH,
+                    WPARAM(0),
+                    LPARAM((cat_w - scale(8, dpi)) as isize),
+                );
 
-        // Right pane
-        let right_x = left_w + scale(14, dpi);
-        let right_w = (width - right_x).max(scale(260, dpi));
-        let status_h = scale(42, dpi);
-        let status_y = (body_h - status_h).max(0);
-        let _ = MoveWindow(
-            self.status_label,
-            right_x,
-            status_y,
-            right_w,
-            status_h,
-            true,
-        );
+                let cat_edit_y = cat_list_y + cat_list_h + gap;
+                let _ = MoveWindow(self.cat_name_edit, 0, cat_edit_y, cat_w, field_h, true);
+                let cat_btn1_y = cat_edit_y + field_h + gap;
+                let bw3 = ((cat_w - gap * 2) / 3).max(40);
+                let _ = MoveWindow(self.btn_cat_add, 0, cat_btn1_y, bw3, btn_h, true);
+                let _ = MoveWindow(self.btn_cat_rename, bw3 + gap, cat_btn1_y, bw3, btn_h, true);
+                let _ = MoveWindow(
+                    self.btn_cat_delete,
+                    (bw3 + gap) * 2,
+                    cat_btn1_y,
+                    bw3,
+                    btn_h,
+                    true,
+                );
+                let cat_btn2_y = cat_btn1_y + btn_h + gap;
+                let bw2 = ((cat_w - gap) / 2).max(40);
+                let _ = MoveWindow(self.btn_cat_up, 0, cat_btn2_y, bw2, btn_h, true);
+                let _ = MoveWindow(self.btn_cat_down, bw2 + gap, cat_btn2_y, bw2, btn_h, true);
 
-        // View A: Single item editor
-        let cat_w = scale(125, dpi);
-        let lbl_name_w = scale(72, dpi);
-        let lbl_cat_w = scale(42, dpi);
-        let name_edit_w = (right_w - lbl_name_w - lbl_cat_w - cat_w - gap * 2).max(scale(90, dpi));
-        let mut y = 0;
-        let _ = MoveWindow(self.lbl_name, right_x, y + 4, lbl_name_w, lbl_h, true);
-        let _ = MoveWindow(
-            self.name_edit,
-            right_x + lbl_name_w,
-            y,
-            name_edit_w,
-            edit_h,
-            true,
-        );
-        let cat_lbl_x = right_x + lbl_name_w + name_edit_w + gap;
-        let _ = MoveWindow(self.lbl_category, cat_lbl_x, y + 4, lbl_cat_w, lbl_h, true);
-        let _ = MoveWindow(
-            self.category_edit,
-            cat_lbl_x + lbl_cat_w,
-            y,
-            cat_w,
-            edit_h,
-            true,
-        );
+                // 中列筛选 + 软件列表
+                let sw_x = cat_w + gap;
+                let lbl_sw_w = scale(42, dpi);
+                let _ = MoveWindow(
+                    self.lbl_sw_search,
+                    sw_x,
+                    body_y + scale(3, dpi),
+                    lbl_sw_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.sw_search_edit,
+                    sw_x + lbl_sw_w + scale(4, dpi),
+                    body_y,
+                    sw_w - lbl_sw_w - scale(4, dpi),
+                    field_h,
+                    true,
+                );
+                let sw_list_y = body_y + field_h + gap;
+                let sw_list_h = (body_h - field_h - gap - btn_h - gap - btn_h - gap).max(120);
+                let _ = MoveWindow(self.sw_list, sw_x, sw_list_y, sw_w, sw_list_h, true);
+                let src_col = scale(60, dpi);
+                let _ = SendMessageW(
+                    self.sw_list,
+                    LVM_SETCOLUMNWIDTH,
+                    WPARAM(0),
+                    LPARAM((sw_w - src_col - scale(8, dpi)).max(80) as isize),
+                );
+                let _ = SendMessageW(
+                    self.sw_list,
+                    LVM_SETCOLUMNWIDTH,
+                    WPARAM(1),
+                    LPARAM(src_col as isize),
+                );
 
-        y += edit_h + gap * 2;
-        let _ = MoveWindow(self.lbl_url, right_x, y, right_w, lbl_h, true);
-        y += lbl_h + scale(4, dpi);
-        let test_w = scale(92, dpi);
-        let _ = MoveWindow(
-            self.url_edit,
-            right_x,
-            y,
-            (right_w - test_w - gap).max(100),
-            edit_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.btn_test_link,
-            right_x + right_w - test_w,
-            y,
-            test_w,
-            btn_h,
-            true,
-        );
+                let sw_btn1_y = sw_list_y + sw_list_h + gap;
+                let sw_bw2 = ((sw_w - gap) / 2).max(50);
+                let _ = MoveWindow(self.btn_sw_new, sw_x, sw_btn1_y, sw_bw2, btn_h, true);
+                let _ = MoveWindow(
+                    self.btn_sw_delete,
+                    sw_x + sw_bw2 + gap,
+                    sw_btn1_y,
+                    sw_bw2,
+                    btn_h,
+                    true,
+                );
+                let sw_btn2_y = sw_btn1_y + btn_h + gap;
+                let sw_bw3 = ((sw_w - gap * 2) / 3).max(50);
+                let _ = MoveWindow(self.btn_sw_up, sw_x, sw_btn2_y, sw_bw3, btn_h, true);
+                let _ = MoveWindow(
+                    self.btn_sw_down,
+                    sw_x + sw_bw3 + gap,
+                    sw_btn2_y,
+                    sw_bw3,
+                    btn_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.btn_sw_batch,
+                    sw_x + (sw_bw3 + gap) * 2,
+                    sw_btn2_y,
+                    sw_bw3,
+                    btn_h,
+                    true,
+                );
 
-        y += edit_h.max(btn_h) + gap * 2;
-        let lbl_code_w = scale(92, dpi);
-        let code_w = scale(88, dpi);
-        let lbl_strat_w = scale(72, dpi);
-        let _ = MoveWindow(self.lbl_code, right_x, y + 4, lbl_code_w, lbl_h, true);
-        let _ = MoveWindow(
-            self.code_edit,
-            right_x + lbl_code_w,
-            y,
-            code_w,
-            edit_h,
-            true,
-        );
-        let strat_lbl_x = right_x + lbl_code_w + code_w + gap;
-        let _ = MoveWindow(
-            self.lbl_strategy,
-            strat_lbl_x,
-            y + 4,
-            lbl_strat_w,
-            lbl_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.strategy_combo,
-            strat_lbl_x + lbl_strat_w,
-            y,
-            (right_x + right_w - strat_lbl_x - lbl_strat_w).max(120),
-            scale(200, dpi),
-            true,
-        );
+                // 右列单条编辑区或批量导入
+                let lbl_w = scale(88, dpi);
+                let val_x = edit_x + lbl_w + scale(6, dpi);
+                let val_w = (edit_w - lbl_w - scale(6, dpi)).max(120);
+                let row_step = field_h + scale(10, dpi);
 
-        y += edit_h + gap * 2;
-        let _ = MoveWindow(self.lbl_silent, right_x, y, right_w, lbl_h, true);
-        y += lbl_h + scale(4, dpi);
-        let _ = MoveWindow(self.silent_args_edit, right_x, y, right_w, edit_h, true);
+                if !self.batch_mode {
+                    let mut y = body_y;
+                    let _ = MoveWindow(
+                        self.lbl_sw_name,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(self.sw_name_edit, val_x, y, val_w, field_h, true);
+                    y += row_step;
 
-        y += edit_h + gap * 2;
-        let save_w = scale(152, dpi);
-        let chk_w = ((right_w - save_w - gap * 2) / 2).max(scale(90, dpi));
-        let _ = MoveWindow(self.desktop_chk, right_x, y + 3, chk_w, chk_h, true);
-        let _ = MoveWindow(
-            self.start_menu_chk,
-            right_x + chk_w + gap,
-            y + 3,
-            chk_w,
-            chk_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.btn_save_item,
-            right_x + right_w - save_w,
-            y,
-            save_w,
-            btn_h,
-            true,
-        );
+                    let _ = MoveWindow(
+                        self.lbl_sw_cat,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(self.sw_cat_combo, val_x, y, val_w, scale(200, dpi), true);
+                    y += row_step;
 
-        // View B: Batch & Lanzou folder import
-        let mut by = 0;
-        let _ = MoveWindow(self.lbl_folder_url, right_x, by, right_w, lbl_h, true);
-        by += lbl_h + scale(4, dpi);
-        let f_code_lbl_w = scale(52, dpi);
-        let f_code_w = scale(68, dpi);
-        let f_btn_w = scale(96, dpi);
-        let f_url_w = (right_w - f_code_lbl_w - f_code_w - f_btn_w - gap * 2).max(100);
-        let _ = MoveWindow(
-            self.batch_folder_url_edit,
-            right_x,
-            by,
-            f_url_w,
-            edit_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.lbl_folder_code,
-            right_x + f_url_w + gap,
-            by + 4,
-            f_code_lbl_w,
-            lbl_h,
-            true,
-        );
-        let _ = MoveWindow(
-            self.batch_folder_code_edit,
-            right_x + f_url_w + gap + f_code_lbl_w,
-            by,
-            f_code_w,
-            edit_h,
-            true,
-        );
-        let _ = MoveWindow(
+                    let test_w = scale(88, dpi);
+                    let _ = MoveWindow(
+                        self.lbl_sw_url,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.sw_url_edit,
+                        val_x,
+                        y,
+                        (val_w - test_w - gap).max(80),
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.btn_sw_test_link,
+                        val_x + (val_w - test_w).max(0),
+                        y,
+                        test_w,
+                        field_h,
+                        true,
+                    );
+                    y += row_step;
+
+                    let _ = MoveWindow(
+                        self.lbl_sw_code,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(self.sw_code_edit, val_x, y, scale(110, dpi), field_h, true);
+                    y += row_step;
+
+                    let _ = MoveWindow(
+                        self.lbl_sw_filename,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(self.sw_filename_edit, val_x, y, val_w, field_h, true);
+                    y += row_step;
+
+                    let _ = MoveWindow(
+                        self.lbl_sw_strategy,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.sw_strategy_combo,
+                        val_x,
+                        y,
+                        val_w,
+                        scale(180, dpi),
+                        true,
+                    );
+                    y += row_step;
+
+                    let _ = MoveWindow(
+                        self.lbl_sw_silent,
+                        edit_x,
+                        y + scale(3, dpi),
+                        lbl_w,
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(self.sw_silent_edit, val_x, y, val_w, field_h, true);
+                    y += row_step;
+
+                    let half_chk = (val_w - gap) / 2;
+                    let _ = MoveWindow(
+                        self.sw_desktop_chk,
+                        val_x,
+                        y,
+                        half_chk,
+                        scale(24, dpi),
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.sw_start_menu_chk,
+                        val_x + half_chk + gap,
+                        y,
+                        half_chk,
+                        scale(24, dpi),
+                        true,
+                    );
+                    y += scale(32, dpi);
+
+                    let _ = MoveWindow(
+                        self.btn_sw_save_item,
+                        val_x,
+                        y,
+                        scale(140, dpi),
+                        btn_h,
+                        true,
+                    );
+                } else {
+                    let mut y = body_y;
+                    let _ = MoveWindow(
+                        self.lbl_batch_folder,
+                        edit_x,
+                        y + scale(3, dpi),
+                        scale(110, dpi),
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.batch_folder_url,
+                        edit_x + scale(114, dpi),
+                        y,
+                        (edit_w - scale(114, dpi)).max(120),
+                        field_h,
+                        true,
+                    );
+                    y += row_step;
+
+                    let _ = MoveWindow(
+                        self.lbl_batch_code,
+                        edit_x,
+                        y + scale(3, dpi),
+                        scale(88, dpi),
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.batch_folder_code,
+                        edit_x + scale(92, dpi),
+                        y,
+                        scale(96, dpi),
+                        field_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.btn_fetch_folder,
+                        edit_x + scale(196, dpi),
+                        y,
+                        scale(110, dpi),
+                        field_h,
+                        true,
+                    );
+                    y += row_step;
+
+                    let _ =
+                        MoveWindow(self.lbl_batch_hint, edit_x, y, edit_w, scale(20, dpi), true);
+                    y += scale(24, dpi);
+                    let memo_h = (height - y - btn_h - gap).max(120);
+                    let _ = MoveWindow(self.batch_text, edit_x, y, edit_w, memo_h, true);
+                    let btn_y = y + memo_h + gap;
+                    let _ = MoveWindow(
+                        self.btn_confirm_batch,
+                        edit_x,
+                        btn_y,
+                        scale(140, dpi),
+                        btn_h,
+                        true,
+                    );
+                    let _ = MoveWindow(
+                        self.btn_cancel_batch,
+                        edit_x + scale(148, dpi),
+                        btn_y,
+                        scale(100, dpi),
+                        btn_h,
+                        true,
+                    );
+                }
+            }
+            ConsoleTab::CustomSystems => {
+                let left_w = scale(320, dpi);
+                let right_x = left_w + gap * 2;
+                let right_w = (width - right_x).max(220);
+
+                let lbl_s_w = scale(42, dpi);
+                let _ = MoveWindow(
+                    self.lbl_sys_search,
+                    0,
+                    body_y + scale(3, dpi),
+                    lbl_s_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.sys_search_edit,
+                    lbl_s_w + scale(4, dpi),
+                    body_y,
+                    left_w - lbl_s_w - scale(4, dpi),
+                    field_h,
+                    true,
+                );
+                let list_y = body_y + field_h + gap;
+                let list_h = (body_h - field_h - gap - btn_h - gap).max(140);
+                let _ = MoveWindow(self.sys_list, 0, list_y, left_w, list_h, true);
+                let tag_col = scale(75, dpi);
+                let _ = SendMessageW(
+                    self.sys_list,
+                    LVM_SETCOLUMNWIDTH,
+                    WPARAM(0),
+                    LPARAM((left_w - tag_col - scale(8, dpi)).max(100) as isize),
+                );
+                let _ = SendMessageW(
+                    self.sys_list,
+                    LVM_SETCOLUMNWIDTH,
+                    WPARAM(1),
+                    LPARAM(tag_col as isize),
+                );
+
+                let btn_y = list_y + list_h + gap;
+                let bw = ((left_w - gap * 3) / 4).max(60);
+                let _ = MoveWindow(self.btn_sys_new, 0, btn_y, bw, btn_h, true);
+                let _ = MoveWindow(self.btn_sys_delete, bw + gap, btn_y, bw, btn_h, true);
+                let _ = MoveWindow(self.btn_sys_up, (bw + gap) * 2, btn_y, bw, btn_h, true);
+                let _ = MoveWindow(self.btn_sys_down, (bw + gap) * 3, btn_y, bw, btn_h, true);
+
+                let lbl_w = scale(96, dpi);
+                let val_x = right_x + lbl_w + scale(6, dpi);
+                let val_w = (right_w - lbl_w - scale(6, dpi)).max(140);
+                let row_step = field_h + scale(12, dpi);
+                let mut y = body_y;
+
+                let _ = MoveWindow(
+                    self.lbl_sys_name,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(self.sys_name_edit, val_x, y, val_w, field_h, true);
+                y += row_step;
+
+                let _ = MoveWindow(
+                    self.lbl_sys_tag,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(self.sys_tag_edit, val_x, y, scale(150, dpi), field_h, true);
+                y += row_step;
+
+                let test_w = scale(92, dpi);
+                let _ = MoveWindow(
+                    self.lbl_sys_url,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.sys_url_edit,
+                    val_x,
+                    y,
+                    (val_w - test_w - gap).max(100),
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.btn_sys_test_link,
+                    val_x + (val_w - test_w).max(0),
+                    y,
+                    test_w,
+                    field_h,
+                    true,
+                );
+                y += row_step;
+
+                let _ = MoveWindow(
+                    self.lbl_sys_code,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(self.sys_code_edit, val_x, y, scale(120, dpi), field_h, true);
+                y += row_step;
+
+                let _ = MoveWindow(
+                    self.lbl_sys_filename,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(self.sys_filename_edit, val_x, y, val_w, field_h, true);
+                y += row_step;
+
+                let _ = MoveWindow(
+                    self.lbl_sys_sha256,
+                    right_x,
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(self.sys_sha256_edit, val_x, y, val_w, field_h, true);
+                y += row_step + scale(6, dpi);
+
+                let _ = MoveWindow(
+                    self.btn_sys_save_item,
+                    val_x,
+                    y,
+                    scale(140, dpi),
+                    btn_h,
+                    true,
+                );
+            }
+            ConsoleTab::SettingsAndPassword => {
+                let mut y = body_y + scale(6, dpi);
+                let radio_h = scale(26, dpi);
+                let _ = MoveWindow(self.lbl_loc_title, 0, y, width, scale(22, dpi), true);
+                y += scale(28, dpi);
+                let _ = MoveWindow(
+                    self.loc_d,
+                    scale(12, dpi),
+                    y,
+                    width - scale(12, dpi),
+                    radio_h,
+                    true,
+                );
+                y += radio_h + scale(4, dpi);
+                let _ = MoveWindow(
+                    self.loc_c,
+                    scale(12, dpi),
+                    y,
+                    width - scale(12, dpi),
+                    radio_h,
+                    true,
+                );
+                y += radio_h + scale(6, dpi);
+
+                let custom_radio_w = scale(140, dpi);
+                let browse_w = scale(90, dpi);
+                let _ = MoveWindow(
+                    self.loc_custom,
+                    scale(12, dpi),
+                    y,
+                    custom_radio_w,
+                    field_h,
+                    true,
+                );
+                let edit_x = scale(12, dpi) + custom_radio_w + gap;
+                let edit_w = (width - edit_x - browse_w - gap).max(160);
+                let _ = MoveWindow(self.loc_edit, edit_x, y, edit_w, field_h, true);
+                let _ = MoveWindow(
+                    self.btn_loc_browse,
+                    edit_x + edit_w + gap,
+                    y,
+                    browse_w,
+                    field_h,
+                    true,
+                );
+                y += field_h + scale(12, dpi);
+                let _ = MoveWindow(
+                    self.btn_open_local_dir,
+                    scale(12, dpi),
+                    y,
+                    scale(220, dpi),
+                    btn_h,
+                    true,
+                );
+
+                y += btn_h + scale(28, dpi);
+                let _ = MoveWindow(self.lbl_pwd_title, 0, y, width, scale(22, dpi), true);
+                y += scale(30, dpi);
+
+                let lbl_w = scale(120, dpi);
+                let pwd_w = scale(260, dpi);
+                let _ = MoveWindow(
+                    self.lbl_old_pwd,
+                    scale(12, dpi),
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.old_pwd_edit,
+                    scale(12, dpi) + lbl_w + gap,
+                    y,
+                    pwd_w,
+                    field_h,
+                    true,
+                );
+                y += field_h + scale(10, dpi);
+
+                let _ = MoveWindow(
+                    self.lbl_new_pwd,
+                    scale(12, dpi),
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.new_pwd_edit,
+                    scale(12, dpi) + lbl_w + gap,
+                    y,
+                    pwd_w,
+                    field_h,
+                    true,
+                );
+                y += field_h + scale(10, dpi);
+
+                let _ = MoveWindow(
+                    self.lbl_confirm_pwd,
+                    scale(12, dpi),
+                    y + scale(3, dpi),
+                    lbl_w,
+                    field_h,
+                    true,
+                );
+                let _ = MoveWindow(
+                    self.confirm_pwd_edit,
+                    scale(12, dpi) + lbl_w + gap,
+                    y,
+                    pwd_w,
+                    field_h,
+                    true,
+                );
+                y += field_h + scale(14, dpi);
+
+                let _ = MoveWindow(
+                    self.btn_change_pwd,
+                    scale(12, dpi) + lbl_w + gap,
+                    y,
+                    scale(140, dpi),
+                    btn_h,
+                    true,
+                );
+            }
+        }
+    }
+
+    unsafe fn apply_theme(&self) {
+        let palette = Palette::system();
+        for list in [self.cat_list, self.sw_list, self.sys_list] {
+            let _ = apply_list_view_theme(list, palette);
+        }
+        for field in [
+            self.cat_name_edit,
+            self.sw_search_edit,
+            self.sw_name_edit,
+            self.sw_cat_combo,
+            self.sw_url_edit,
+            self.sw_code_edit,
+            self.sw_filename_edit,
+            self.sw_strategy_combo,
+            self.sw_silent_edit,
+            self.batch_folder_url,
+            self.batch_folder_code,
+            self.batch_text,
+            self.sys_search_edit,
+            self.sys_name_edit,
+            self.sys_tag_edit,
+            self.sys_url_edit,
+            self.sys_code_edit,
+            self.sys_filename_edit,
+            self.sys_sha256_edit,
+            self.loc_edit,
+            self.old_pwd_edit,
+            self.new_pwd_edit,
+            self.confirm_pwd_edit,
+        ] {
+            apply_control_theme(field, palette, NativeControlKind::Field);
+        }
+        for control in [
+            self.tab_sw,
+            self.tab_sys,
+            self.tab_settings,
+            self.btn_cat_add,
+            self.btn_cat_rename,
+            self.btn_cat_delete,
+            self.btn_cat_up,
+            self.btn_cat_down,
+            self.btn_sw_new,
+            self.btn_sw_delete,
+            self.btn_sw_up,
+            self.btn_sw_down,
+            self.btn_sw_batch,
+            self.btn_sw_test_link,
+            self.sw_desktop_chk,
+            self.sw_start_menu_chk,
+            self.btn_sw_save_item,
             self.btn_fetch_folder,
-            right_x + right_w - f_btn_w,
-            by,
-            f_btn_w,
-            btn_h,
-            true,
-        );
-
-        by += edit_h.max(btn_h) + gap * 2;
-        let _ = MoveWindow(self.lbl_batch_text, right_x, by, right_w, lbl_h, true);
-        by += lbl_h + scale(4, dpi);
-        let batch_btn_y = (status_y - btn_h - gap).max(by + scale(60, dpi));
-        let batch_edit_h = (batch_btn_y - by - gap).max(scale(60, dpi));
-        let _ = MoveWindow(
-            self.batch_text_edit,
-            right_x,
-            by,
-            right_w,
-            batch_edit_h,
-            true,
-        );
-        let b_btn_w = ((right_w - gap) / 2).max(scale(110, dpi));
-        let _ = MoveWindow(
             self.btn_confirm_batch,
-            right_x,
-            batch_btn_y,
-            b_btn_w,
-            btn_h,
-            true,
-        );
-        let _ = MoveWindow(
             self.btn_cancel_batch,
-            right_x + b_btn_w + gap,
-            batch_btn_y,
-            right_w - b_btn_w - gap,
-            btn_h,
-            true,
-        );
+            self.btn_sys_new,
+            self.btn_sys_delete,
+            self.btn_sys_up,
+            self.btn_sys_down,
+            self.btn_sys_test_link,
+            self.btn_sys_save_item,
+            self.loc_d,
+            self.loc_c,
+            self.loc_custom,
+            self.btn_loc_browse,
+            self.btn_open_local_dir,
+            self.btn_change_pwd,
+        ] {
+            apply_control_theme(control, palette, NativeControlKind::General);
+        }
     }
 }
 
-fn infer_name_from_url(raw_url: &str) -> String {
-    let base = raw_url.split(['?', '#']).next().unwrap_or(raw_url);
-    let last = base.rsplit('/').next().unwrap_or("自定义软件").trim();
-    if last.is_empty() {
-        return "自定义软件".to_owned();
+pub fn filter_software_indices(items: &[UserSoftwareEntry], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            q.is_empty()
+                || entry.name.to_ascii_lowercase().contains(&q)
+                || entry.url.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub fn filter_system_indices(items: &[CustomSystemImageEntry], query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, sys)| {
+            q.is_empty()
+                || sys.display_name.to_ascii_lowercase().contains(&q)
+                || sys.os_tag.to_ascii_lowercase().contains(&q)
+                || sys.download_url.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub const fn deploy_kind_combo_index(kind: CustomDeployKind) -> usize {
+    match kind {
+        CustomDeployKind::SmartAuto => 0,
+        CustomDeployKind::Installer => 1,
+        CustomDeployKind::ArchivePortable => 2,
+        CustomDeployKind::SingleExePortable => 3,
+        CustomDeployKind::FolderPortable => 4,
     }
-    let stem = last.rsplit_once('.').map(|(s, _)| s).unwrap_or(last);
-    if stem.is_empty() {
-        last.to_owned()
-    } else {
-        stem.to_owned()
+}
+
+pub const fn deploy_kind_from_combo_index(index: usize) -> CustomDeployKind {
+    match index {
+        1 => CustomDeployKind::Installer,
+        2 => CustomDeployKind::ArchivePortable,
+        3 => CustomDeployKind::SingleExePortable,
+        4 => CustomDeployKind::FolderPortable,
+        _ => CustomDeployKind::SmartAuto,
     }
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
-    ((i64::from(value) * i64::from(dpi.max(1)) + 48) / 96) as i32
+    value * dpi as i32 / 96
 }
 
-unsafe fn set_text(control: HWND, text: &str) {
-    let w = wide(text);
-    let _ = SetWindowTextW(control, PCWSTR(w.as_ptr()));
+unsafe fn set_window_text(hwnd: HWND, value: &str) {
+    let w = wide(value);
+    let _ = SetWindowTextW(hwnd, PCWSTR(w.as_ptr()));
 }
 
-unsafe fn read_text(control: HWND) -> String {
-    let len = GetWindowTextLengthW(control).max(0) as usize;
-    let mut buf = vec![0u16; len + 1];
-    let copied = GetWindowTextW(control, &mut buf).max(0) as usize;
-    String::from_utf16_lossy(&buf[..copied.min(buf.len())])
+unsafe fn read_window_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
 }
 
-unsafe fn set_checkbox(control: HWND, checked: bool) {
+unsafe fn set_check(hwnd: HWND, checked: bool) {
+    let _ = SendMessageW(hwnd, BM_SETCHECK, WPARAM(usize::from(checked)), LPARAM(0));
+}
+
+unsafe fn get_check(hwnd: HWND) -> bool {
+    SendMessageW(hwnd, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
+}
+
+unsafe fn insert_column(list: HWND, index: i32, title: &str, width: i32) {
+    let mut title_w = wide(title);
+    let mut col = LVCOLUMNW {
+        mask: LVCF_TEXT | LVCF_WIDTH,
+        cx: width,
+        pszText: PWSTR(title_w.as_mut_ptr()),
+        ..Default::default()
+    };
     let _ = SendMessageW(
-        control,
-        BM_SETCHECK,
-        WPARAM(usize::from(checked)),
-        LPARAM(0),
+        list,
+        LVM_INSERTCOLUMNW,
+        WPARAM(index as usize),
+        LPARAM(&mut col as *mut _ as isize),
     );
 }
 
-unsafe fn is_checkbox(control: HWND) -> bool {
-    SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
-}
-
-unsafe fn set_radio(control: HWND, checked: bool) {
-    let _ = SendMessageW(
-        control,
-        BM_SETCHECK,
-        WPARAM(usize::from(checked)),
-        LPARAM(0),
-    );
-}
-
-unsafe fn is_radio(control: HWND) -> bool {
-    SendMessageW(control, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1
-}
-
-unsafe fn insert_list_columns(list: HWND) {
-    for (idx, (title, w_px)) in [("名称", 130), ("分类", 82), ("来源", 76), ("安装方式", 76)]
-        .into_iter()
-        .enumerate()
-    {
-        let mut t = wide(title);
-        let mut col = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: w_px,
-            pszText: PWSTR(t.as_mut_ptr()),
-            ..Default::default()
-        };
-        let _ = SendMessageW(
-            list,
-            LVM_INSERTCOLUMNW,
-            WPARAM(idx),
-            LPARAM((&mut col as *mut LVCOLUMNW) as isize),
-        );
-    }
-}
-
-unsafe fn layout_list_columns(list: HWND, list_width: i32, dpi: u32) {
-    let usable = (list_width - scale(20, dpi)).max(120);
-    let c1 = usable * 38 / 100;
-    let c2 = usable * 22 / 100;
-    let c3 = usable * 20 / 100;
-    let c4 = (usable - c1 - c2 - c3).max(40);
-    for (idx, w) in [c1, c2, c3, c4].into_iter().enumerate() {
-        let _ = SendMessageW(list, LVM_SETCOLUMNWIDTH, WPARAM(idx), LPARAM(w as isize));
-    }
-}
-
-unsafe fn insert_row(list: HWND, index: i32, value: &str) {
-    let mut t = wide(value);
+unsafe fn insert_row(list: HWND, index: i32, text: &str) {
+    let mut text_w = wide(text);
     let mut item = LVITEMW {
         mask: LVIF_TEXT,
         iItem: index,
-        pszText: PWSTR(t.as_mut_ptr()),
+        iSubItem: 0,
+        pszText: PWSTR(text_w.as_mut_ptr()),
         ..Default::default()
     };
     let _ = SendMessageW(
         list,
         LVM_INSERTITEMW,
         WPARAM(0),
-        LPARAM((&mut item as *mut LVITEMW) as isize),
+        LPARAM(&mut item as *mut _ as isize),
     );
 }
 
-unsafe fn set_subitem(list: HWND, row: i32, col: i32, value: &str) {
-    let mut t = wide(value);
+unsafe fn set_subitem(list: HWND, index: i32, subitem: i32, text: &str) {
+    const LVM_SETITEMTEXTW: u32 = 0x1074;
+    let mut text_w = wide(text);
     let mut item = LVITEMW {
         mask: LVIF_TEXT,
-        iItem: row,
-        iSubItem: col,
-        pszText: PWSTR(t.as_mut_ptr()),
+        iItem: index,
+        iSubItem: subitem,
+        pszText: PWSTR(text_w.as_mut_ptr()),
         ..Default::default()
     };
     let _ = SendMessageW(
         list,
-        0x104C, // LVM_SETITEMTEXTW
-        WPARAM(0),
-        LPARAM((&mut item as *mut LVITEMW) as isize),
+        LVM_SETITEMTEXTW,
+        WPARAM(index as usize),
+        LPARAM(&mut item as *mut _ as isize),
     );
 }
 
-unsafe fn select_list_row(list: HWND, row: usize) {
+unsafe fn select_list_row(list: HWND, index: i32) {
     let mut item = LVITEMW {
         stateMask: LVIS_SELECTED,
         state: LVIS_SELECTED,
@@ -1581,7 +2748,99 @@ unsafe fn select_list_row(list: HWND, row: usize) {
     let _ = SendMessageW(
         list,
         LVM_SETITEMSTATE,
-        WPARAM(row),
-        LPARAM((&mut item as *mut LVITEMW) as isize),
+        WPARAM(index as usize),
+        LPARAM(&mut item as *mut _ as isize),
     );
+}
+
+unsafe fn selected_list_row(list: HWND) -> Option<usize> {
+    let idx = SendMessageW(
+        list,
+        LVM_GETNEXTITEM,
+        WPARAM(usize::MAX),
+        LPARAM(LVNI_SELECTED),
+    )
+    .0;
+    usize::try_from(idx).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_ownership_covers_console_controls_only() {
+        assert!(NativeSoftwareManagerDialog::owns_command(ID_MGR_TAB_SW));
+        assert!(NativeSoftwareManagerDialog::owns_command(ID_SW_SEARCH_EDIT));
+        assert!(NativeSoftwareManagerDialog::owns_command(ID_SYS_SAVE_ITEM));
+        assert!(NativeSoftwareManagerDialog::owns_command(
+            ID_SET_CHANGE_PWD_BTN
+        ));
+        assert!(!NativeSoftwareManagerDialog::owns_command(
+            ID_AUTH_PASSWORD_EDIT
+        ));
+        assert!(!NativeSoftwareManagerDialog::owns_command(65_000));
+    }
+
+    #[test]
+    fn search_filters_map_back_to_original_indices() {
+        let items = vec![
+            UserSoftwareEntry {
+                id: "1".into(),
+                name: "7-Zip".into(),
+                category: "压缩".into(),
+                url: "https://example.com/7z.exe".into(),
+                extraction_code: String::new(),
+                deploy_kind: CustomDeployKind::SmartAuto,
+                custom_silent_args: String::new(),
+                shortcut_target_rel: String::new(),
+                create_desktop_shortcut: true,
+                create_start_menu_shortcut: false,
+                file_size_hint: String::new(),
+            },
+            UserSoftwareEntry {
+                id: "2".into(),
+                name: "WeChat".into(),
+                category: "社交".into(),
+                url: "https://example.lanzouo.com/iWechat".into(),
+                extraction_code: "1234".into(),
+                deploy_kind: CustomDeployKind::SmartAuto,
+                custom_silent_args: String::new(),
+                shortcut_target_rel: String::new(),
+                create_desktop_shortcut: true,
+                create_start_menu_shortcut: false,
+                file_size_hint: String::new(),
+            },
+        ];
+        assert_eq!(filter_software_indices(&items, ""), vec![0, 1]);
+        assert_eq!(filter_software_indices(&items, "lanzouo"), vec![1]);
+
+        let systems = vec![CustomSystemImageEntry {
+            id: "s1".into(),
+            display_name: "Win11 24H2 Pro".into(),
+            os_tag: "Win11".into(),
+            download_url: "https://example.com/w11.iso".into(),
+            extraction_code: String::new(),
+            filename: String::new(),
+            sha256: String::new(),
+            description: String::new(),
+            enabled: true,
+        }];
+        assert_eq!(filter_system_indices(&systems, "24h2"), vec![0]);
+        assert!(filter_system_indices(&systems, "xp").is_empty());
+    }
+
+    #[test]
+    fn deploy_kind_combo_roundtrip_is_consistent() {
+        for kind in [
+            CustomDeployKind::SmartAuto,
+            CustomDeployKind::Installer,
+            CustomDeployKind::ArchivePortable,
+            CustomDeployKind::SingleExePortable,
+            CustomDeployKind::FolderPortable,
+        ] {
+            let idx = deploy_kind_combo_index(kind);
+            assert_eq!(deploy_kind_from_combo_index(idx), kind);
+        }
+    }
 }

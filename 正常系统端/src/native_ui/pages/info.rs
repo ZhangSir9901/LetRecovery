@@ -1,3 +1,4 @@
+//! 本文件核心作用：原生“硬件信息”与“关于”页面实现（已移除匿名统计开关控件）。
 //! Native hardware-information and about pages.
 //!
 //! Hardware values are presented as a responsive category/item/value report ListView;
@@ -919,14 +920,8 @@ impl AboutPage {
             ID_ABOUT_AUTOMATION_EXPORT,
         )?;
         set_checked(automation_export, labels.automation_export_enabled);
-        let automatic_feedback = child(
-            parent,
-            w!("BUTTON"),
-            &crate::tr!("发送匿名统计"),
-            BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
-            ID_ABOUT_AUTOMATIC_FEEDBACK,
-        )?;
-        set_checked(automatic_feedback, labels.automatic_feedback_enabled);
+        // 定制版已彻底移除“发送匿名统计”控件与上传功能，不再创建该复选框。
+        let automatic_feedback = HWND::default();
         let update_check = child(
             parent,
             w!("BUTTON"),
@@ -1111,11 +1106,9 @@ impl AboutPage {
     }
 
     pub unsafe fn automatic_feedback_enabled(&self) -> bool {
-        is_checked(self.automatic_feedback)
+        false
     }
-    pub unsafe fn set_automatic_feedback_enabled(&self, enabled: bool) {
-        set_checked(self.automatic_feedback, enabled);
-    }
+    pub unsafe fn set_automatic_feedback_enabled(&self, _enabled: bool) {}
 
     pub unsafe fn update_check_enabled(&self) -> bool {
         is_checked(self.update_check)
@@ -1201,7 +1194,6 @@ impl AboutPage {
             self.automation_export,
             &crate::tr!("显示“导出自动化配置”按钮"),
         );
-        set_text(self.automatic_feedback, &crate::tr!("发送匿名统计"));
         set_text(self.update_check, &crate::tr!("自动检查更新"));
         set_text(self.wim_engine_label, &crate::tr!("WIM 引擎:"));
         set_text(self.download_threads_label, &crate::tr!("下载线程:"));

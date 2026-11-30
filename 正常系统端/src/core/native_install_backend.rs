@@ -7195,14 +7195,6 @@ impl ProductionInstallBackend {
                 "[NATIVE INSTALL] first-logon account helper staging failed; only the defaultuser0 cleanup is skipped: {error:#}"
             );
         }
-        if let Some(ticket) = crate::core::install_stats::current_ticket() {
-            match lr_core::first_logon::stage_install_report(&self.target, &ticket) {
-                Ok(_) => log::info!("[INSTALL STATS] staged the first-logon success report"),
-                Err(error) => log::warn!(
-                    "[INSTALL STATS] could not stage the first-logon success report: {error:#}"
-                ),
-            }
-        }
         let ntdll = Path::new(&self.target)
             .join("Windows")
             .join("System32")

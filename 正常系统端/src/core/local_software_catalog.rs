@@ -1130,6 +1130,477 @@ fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
+/// 管理员加密总目录文件名（存放在 `<exe_dir>\bin\custom_catalog.dat`）。
+pub const MASTER_CATALOG_FILE_NAME: &str = "custom_catalog.dat";
+
+fn slugify_ascii_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn default_master_schema_version() -> u32 {
+    3
+}
+
+fn default_admin_salt_value() -> String {
+    lr_core::admin_vault::compile_time_admin_salt().to_string()
+}
+
+fn default_admin_hash_value() -> String {
+    lr_core::admin_vault::compile_time_admin_password_sha256().to_string()
+}
+
+/// 自定义系统镜像条目（支持直链与蓝奏云分享链接，保存后在“自定义镜像”标签展示）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomSystemImageEntry {
+    #[serde(default)]
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub os_tag: String,
+    pub download_url: String,
+    #[serde(default)]
+    pub extraction_code: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl CustomSystemImageEntry {
+    pub fn normalized(&self, fallback_index: usize) -> Self {
+        let mut copy = self.clone();
+        copy.display_name = copy.display_name.trim().to_string();
+        copy.os_tag = copy.os_tag.trim().to_string();
+        if copy.os_tag.is_empty() {
+            copy.os_tag = if copy.is_win11() {
+                "Win11".to_string()
+            } else {
+                "Win10".to_string()
+            };
+        }
+        copy.download_url = copy.download_url.trim().to_string();
+        copy.extraction_code = copy.extraction_code.trim().to_string();
+        copy.filename = copy.filename.trim().to_string();
+        copy.sha256 = copy.sha256.trim().to_ascii_lowercase();
+        copy.description = copy.description.trim().to_string();
+        copy.id = copy.id.trim().to_string();
+        if copy.id.is_empty() {
+            let slug = slugify_ascii_id(&copy.display_name);
+            copy.id = if slug.is_empty() {
+                format!("custom-sys-{:03}", fallback_index + 1)
+            } else {
+                format!("custom-sys-{slug}-{:03}", fallback_index + 1)
+            };
+        }
+        copy
+    }
+
+    pub fn is_win11(&self) -> bool {
+        let lower_tag = self.os_tag.to_ascii_lowercase();
+        let lower_name = self.display_name.to_ascii_lowercase();
+        lower_tag.contains("11")
+            || lower_name.contains("win11")
+            || lower_name.contains("windows 11")
+    }
+
+    pub fn to_online_system(&self) -> crate::download::config::OnlineSystem {
+        crate::download::config::OnlineSystem {
+            download_url: self.download_url.clone(),
+            display_name: self.display_name.clone(),
+            is_win11: self.is_win11(),
+            filename: (!self.filename.is_empty()).then(|| self.filename.clone()),
+            md5: None,
+            sha256: (!self.sha256.is_empty()).then(|| self.sha256.clone()),
+        }
+    }
+}
+
+/// 管理员可编排的软件分类节点（支持空分类占位、增删改查与调序）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedSoftwareCategory {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub items: Vec<UserSoftwareEntry>,
+}
+
+/// 管理员统一托管的加密总目录（存储在 `bin\custom_catalog.dat`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomMasterCatalog {
+    #[serde(default = "default_master_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_admin_salt_value")]
+    pub admin_salt: String,
+    #[serde(default = "default_admin_hash_value")]
+    pub admin_password_sha256: String,
+    #[serde(default)]
+    pub location: SoftwareInstallLocationConfig,
+    #[serde(default)]
+    pub software_categories: Vec<ManagedSoftwareCategory>,
+    #[serde(default)]
+    pub custom_systems: Vec<CustomSystemImageEntry>,
+}
+
+impl Default for CustomMasterCatalog {
+    fn default() -> Self {
+        Self {
+            schema_version: default_master_schema_version(),
+            admin_salt: default_admin_salt_value(),
+            admin_password_sha256: default_admin_hash_value(),
+            location: SoftwareInstallLocationConfig::default(),
+            software_categories: default_managed_software_categories(),
+            custom_systems: Vec::new(),
+        }
+    }
+}
+
+/// 生成默认 13 个纯净空白软件分类（零内置第三方作者软件）。
+pub fn default_managed_software_categories() -> Vec<ManagedSoftwareCategory> {
+    const DEFAULTS: &[(&str, &str)] = &[
+        ("cat_security", "安全防护"),
+        ("cat_browser", "网页浏览器"),
+        ("cat_chat", "聊天与会议"),
+        ("cat_office", "办公与笔记"),
+        ("cat_pdf", "文档与 PDF"),
+        ("cat_cloud", "云盘与同步"),
+        ("cat_archive", "压缩与解压"),
+        ("cat_dev", "开发工具"),
+        ("cat_runtime", "运行库与环境"),
+        ("cat_network", "网络工具"),
+        ("cat_remote", "远程控制"),
+        ("cat_download", "下载工具"),
+        ("cat_media", "影音播放与制作"),
+    ];
+    DEFAULTS
+        .iter()
+        .map(|(id, name)| ManagedSoftwareCategory {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            description: String::new(),
+            items: Vec::new(),
+        })
+        .collect()
+}
+
+impl CustomMasterCatalog {
+    pub fn normalize(&mut self) {
+        if self.schema_version < 3 {
+            self.schema_version = 3;
+        }
+        if self.admin_salt.trim().is_empty() || self.admin_password_sha256.trim().len() != 64 {
+            self.admin_salt = default_admin_salt_value();
+            self.admin_password_sha256 = default_admin_hash_value();
+        }
+        self.location.custom_directory = self.location.custom_directory.trim().to_string();
+
+        for (cat_idx, cat) in self.software_categories.iter_mut().enumerate() {
+            cat.name = cat.name.trim().to_string();
+            if cat.name.is_empty() {
+                cat.name = format!("未命名分类 {}", cat_idx + 1);
+            }
+            cat.description = cat.description.trim().to_string();
+            cat.id = cat.id.trim().to_string();
+            if cat.id.is_empty() {
+                let slug = slugify_ascii_id(&cat.name);
+                cat.id = if slug.is_empty() {
+                    format!("cat-{}", cat_idx + 1)
+                } else {
+                    format!("cat-{slug}")
+                };
+            }
+            for item in &mut cat.items {
+                item.category = cat.name.clone();
+                if item.id.trim().is_empty() {
+                    let slug = slugify_ascii_id(&item.name);
+                    if !slug.is_empty() {
+                        item.id = format!("{}-{slug}", cat.id);
+                    }
+                }
+            }
+        }
+
+        for (idx, system) in self.custom_systems.iter_mut().enumerate() {
+            *system = system.normalized(idx);
+        }
+    }
+
+    pub fn enabled_custom_systems(&self) -> Vec<CustomSystemImageEntry> {
+        self.custom_systems
+            .iter()
+            .filter(|item| {
+                item.enabled
+                    && !item.display_name.trim().is_empty()
+                    && !item.download_url.trim().is_empty()
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// 返回正式运行的加密总目录路径：`bin\custom_catalog.dat`。
+pub fn executable_master_catalog_path() -> PathBuf {
+    crate::utils::path::get_bin_dir().join(MASTER_CATALOG_FILE_NAME)
+}
+
+fn random_vault_bytes<const N: usize>() -> Result<[u8; N]> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let mut bytes = [0u8; N];
+        let status = unsafe {
+            BCryptGenRandom(
+                BCRYPT_ALG_HANDLE::default(),
+                &mut bytes,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status.is_err() {
+            anyhow::bail!("BCryptGenRandom 失败: 0x{:08X}", status.0 as u32);
+        }
+        Ok(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok([0xA5u8; N])
+    }
+}
+
+/// 加载 `<exe_dir>\bin\custom_catalog.dat`；如存在旧版明文 `user_sources.json`，自动迁移并销毁旧明文。
+pub fn load_executable_master_catalog() -> CustomMasterCatalog {
+    let vault_path = executable_master_catalog_path();
+    let legacy_root = executable_custom_apps_root();
+    load_master_catalog_at(&vault_path, legacy_root.as_deref())
+}
+
+/// 将加密总目录保存至 `<exe_dir>\bin\custom_catalog.dat`。
+pub fn save_executable_master_catalog(catalog: &CustomMasterCatalog) -> Result<()> {
+    let vault_path = executable_master_catalog_path();
+    save_master_catalog_at(&vault_path, catalog)
+}
+
+pub fn load_master_catalog_at(
+    vault_path: &Path,
+    legacy_apps_root: Option<&Path>,
+) -> CustomMasterCatalog {
+    if vault_path.is_file() {
+        match std::fs::read(vault_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| lr_core::admin_vault::decrypt_catalog_payload(&bytes))
+            .and_then(|plain| Ok(serde_json::from_slice::<CustomMasterCatalog>(&plain)?))
+        {
+            Ok(mut catalog) => {
+                catalog.normalize();
+                return catalog;
+            }
+            Err(error) => {
+                log::warn!(
+                    "[CATALOG VAULT] 无法加载加密目录 {}，回退默认分类: {error:#}",
+                    vault_path.display()
+                );
+            }
+        }
+    }
+
+    if let Some(apps_root) = legacy_apps_root {
+        let legacy_file = apps_root.join(USER_SOURCES_FILE_NAME);
+        if legacy_file.is_file() {
+            let legacy = load_user_sources_from_root(apps_root);
+            let mut migrated = CustomMasterCatalog::default();
+            for mut entry in legacy.items {
+                let target_cat = entry.category.trim().to_string();
+                let cat_name = if target_cat.is_empty() {
+                    "常用软件".to_string()
+                } else {
+                    target_cat
+                };
+                entry.category = cat_name.clone();
+                if let Some(existing) = migrated
+                    .software_categories
+                    .iter_mut()
+                    .find(|cat| cat.name == cat_name)
+                {
+                    existing.items.push(entry);
+                } else {
+                    migrated.software_categories.push(ManagedSoftwareCategory {
+                        id: format!("cat-{}", migrated.software_categories.len() + 1),
+                        name: cat_name,
+                        description: String::new(),
+                        items: vec![entry],
+                    });
+                }
+            }
+            migrated.normalize();
+            if let Err(error) = save_master_catalog_at(vault_path, &migrated) {
+                log::warn!("[CATALOG VAULT] 迁移旧软件源配置失败: {error:#}");
+            } else if let Err(error) = std::fs::remove_file(&legacy_file) {
+                log::warn!("[CATALOG VAULT] 删除旧明文配置文件失败: {error:#}");
+            } else {
+                log::info!(
+                    "[CATALOG VAULT] 已将旧配置迁移至加密总目录 {}",
+                    vault_path.display()
+                );
+            }
+            return migrated;
+        }
+    }
+
+    CustomMasterCatalog::default()
+}
+
+pub fn save_master_catalog_at(vault_path: &Path, catalog: &CustomMasterCatalog) -> Result<()> {
+    let mut normalized = catalog.clone();
+    normalized.normalize();
+    if let Some(parent) = vault_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec(&normalized)?;
+    let nonce = random_vault_bytes::<{ lr_core::admin_vault::VAULT_NONCE_LEN }>()?;
+    let blob = lr_core::admin_vault::encrypt_catalog_payload(&json, nonce);
+    let tmp_path = vault_path.with_extension("dat.tmp");
+    std::fs::write(&tmp_path, &blob)?;
+    if vault_path.exists() {
+        let _ = std::fs::remove_file(vault_path);
+    }
+    std::fs::rename(&tmp_path, vault_path)?;
+    Ok(())
+}
+
+/// 校验管理员密码（加盐 SHA-256 常量时间比对）。
+pub fn verify_master_catalog_password(catalog: &CustomMasterCatalog, candidate: &str) -> bool {
+    lr_core::admin_vault::verify_salted_password(
+        &catalog.admin_salt,
+        &catalog.admin_password_sha256,
+        candidate,
+    )
+}
+
+/// 修改管理员密码并生成新盐值，调用后需由外层持久化保存 `CustomMasterCatalog`。
+pub fn update_master_catalog_password(
+    catalog: &mut CustomMasterCatalog,
+    current_password: &str,
+    new_password: &str,
+) -> Result<()> {
+    if !verify_master_catalog_password(catalog, current_password) {
+        anyhow::bail!("当前管理员密码不正确");
+    }
+    if new_password.chars().count() < 4 {
+        anyhow::bail!("新管理员密码长度不能少于 4 位");
+    }
+    let salt_bytes = random_vault_bytes::<16>()?;
+    let new_salt: String = salt_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let new_hash = lr_core::admin_vault::compute_salted_password_sha256(&new_salt, new_password);
+    catalog.admin_salt = new_salt;
+    catalog.admin_password_sha256 = new_hash;
+    Ok(())
+}
+
+/// 基于加密总目录及可选本地 `custom_apps` 目录构建软件分类（绝不包含任何作者内置软件）。
+pub fn build_master_software_categories(
+    catalog: &CustomMasterCatalog,
+    include_empty: bool,
+    local_apps_root: Option<&Path>,
+) -> Vec<SoftwareCategory> {
+    let mut result = Vec::new();
+    for category in &catalog.software_categories {
+        let cat_name = category.name.trim();
+        if cat_name.is_empty() {
+            continue;
+        }
+        let mut enabled_entries = Vec::new();
+        for item in &category.items {
+            let mut copy = item.clone();
+            copy.category = cat_name.to_string();
+            enabled_entries.push(copy);
+        }
+        let mut built: Vec<OnlineSoftware> = if enabled_entries.is_empty() {
+            Vec::new()
+        } else {
+            let tmp = UserSoftwareSourcesConfig {
+                include_official_source: false,
+                items: enabled_entries,
+            };
+            build_user_configured_categories(&tmp)
+                .into_iter()
+                .flat_map(|c| c.items)
+                .collect()
+        };
+        for item in &mut built {
+            if let Some(spec) = &mut item.custom_spec {
+                spec.location_policy = catalog.location.clone();
+            }
+        }
+        if !built.is_empty() || include_empty {
+            result.push(SoftwareCategory {
+                id: if category.id.trim().is_empty() {
+                    cat_name.to_string()
+                } else {
+                    category.id.clone()
+                },
+                name: cat_name.to_string(),
+                description: category.description.clone(),
+                items: built,
+            });
+        }
+    }
+
+    if let Some(apps_root) = local_apps_root {
+        for local_cat in scan_local_software_categories(apps_root) {
+            if local_cat.items.is_empty() {
+                continue;
+            }
+            if let Some(existing) = result
+                .iter_mut()
+                .find(|cat| cat.name.eq_ignore_ascii_case(&local_cat.name))
+            {
+                for item in local_cat.items {
+                    if !existing
+                        .items
+                        .iter()
+                        .any(|old| old.id == item.id || old.name == item.name)
+                    {
+                        existing.items.push(item);
+                    }
+                }
+            } else {
+                result.push(local_cat);
+            }
+        }
+    }
+
+    result
+}
+
+/// 加载正式运行的加密总目录，并返回完整软件分类列表（含空分类占位）与是否含本地/自定义源标记。
+pub fn scan_master_and_local_software_categories(
+    include_empty: bool,
+) -> (CustomMasterCatalog, Vec<SoftwareCategory>, bool) {
+    let catalog = load_executable_master_catalog();
+    let local_root = executable_custom_apps_root();
+    let categories =
+        build_master_software_categories(&catalog, include_empty, local_root.as_deref());
+    (catalog, categories, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,5 +1764,93 @@ mod tests {
             .filter_map(NativeDownloadController::selected_package)
             .collect();
         validate_selected_packages(&selected).unwrap();
+    }
+
+    #[test]
+    fn master_catalog_defaults_to_13_empty_categories_and_zero_author_software() {
+        let catalog = CustomMasterCatalog::default();
+        assert_eq!(catalog.software_categories.len(), 13);
+        assert!(catalog.custom_systems.is_empty());
+        assert!(catalog
+            .software_categories
+            .iter()
+            .all(|cat| cat.items.is_empty()));
+
+        let for_download = build_master_software_categories(&catalog, true, None);
+        assert_eq!(for_download.len(), 13);
+        assert!(for_download.iter().all(|cat| cat.items.is_empty()));
+
+        let for_preinstall = build_master_software_categories(&catalog, false, None);
+        assert!(for_preinstall.is_empty());
+    }
+
+    #[test]
+    fn master_catalog_vault_roundtrip_password_change_and_custom_system_work() {
+        let temp = ScopedTempDir::create_in(&std::env::temp_dir(), "lr-master-vault").unwrap();
+        let vault_path = temp.path().join("bin").join(MASTER_CATALOG_FILE_NAME);
+
+        let mut catalog = CustomMasterCatalog::default();
+        let test_salt = "unit_salt_1234";
+        let old_secret = "unit_secret_alpha";
+        let new_secret = "unit_secret_beta";
+        catalog.admin_salt = test_salt.to_string();
+        catalog.admin_password_sha256 =
+            lr_core::admin_vault::compute_salted_password_sha256(test_salt, old_secret);
+        catalog.location = SoftwareInstallLocationConfig {
+            preference: InstallDrivePreference::ForceCDrive,
+            custom_directory: String::new(),
+        };
+        catalog.custom_systems.push(CustomSystemImageEntry {
+            id: String::new(),
+            display_name: "Win11 24H2 自定义纯净版".to_string(),
+            os_tag: "Win11".to_string(),
+            download_url: "https://example.lanzouo.com/iSys12345".to_string(),
+            extraction_code: "ab12".to_string(),
+            filename: "Win11_24H2_Custom.iso".to_string(),
+            sha256: String::new(),
+            description: "个人定制镜像".to_string(),
+            enabled: true,
+        });
+        catalog.software_categories[0]
+            .items
+            .push(UserSoftwareEntry {
+                id: String::new(),
+                name: "测试安全工具".to_string(),
+                category: String::new(),
+                url: "https://example.lanzouo.com/iApp123".to_string(),
+                extraction_code: "9988".to_string(),
+                deploy_kind: CustomDeployKind::SmartAuto,
+                custom_silent_args: String::new(),
+                shortcut_target_rel: String::new(),
+                create_desktop_shortcut: true,
+                create_start_menu_shortcut: false,
+                file_size_hint: "10 MB".to_string(),
+            });
+
+        save_master_catalog_at(&vault_path, &catalog).unwrap();
+        let raw_bytes = std::fs::read(&vault_path).unwrap();
+        assert!(raw_bytes.starts_with(lr_core::admin_vault::VAULT_MAGIC));
+        assert!(!String::from_utf8_lossy(&raw_bytes).contains("Win11 24H2"));
+
+        let mut loaded = load_master_catalog_at(&vault_path, None);
+        assert!(verify_master_catalog_password(&loaded, old_secret));
+        assert!(!verify_master_catalog_password(&loaded, new_secret));
+        assert_eq!(loaded.custom_systems.len(), 1);
+        assert!(loaded.custom_systems[0].is_win11());
+
+        update_master_catalog_password(&mut loaded, old_secret, new_secret).unwrap();
+        save_master_catalog_at(&vault_path, &loaded).unwrap();
+        let reloaded = load_master_catalog_at(&vault_path, None);
+        assert!(!verify_master_catalog_password(&reloaded, old_secret));
+        assert!(verify_master_catalog_password(&reloaded, new_secret));
+
+        let built = build_master_software_categories(&reloaded, true, None);
+        assert_eq!(built.len(), 13);
+        assert_eq!(built[0].items.len(), 1);
+        let spec = built[0].items[0].custom_spec.as_ref().unwrap();
+        assert_eq!(
+            spec.location_policy.preference,
+            InstallDrivePreference::ForceCDrive
+        );
     }
 }

@@ -18,6 +18,8 @@ concurrency:
 
 env:
   LR_BRAND_FEATURE_SELF_UPDATE: "0"
+  LR_BRAND_FEATURE_AUTOMATIC_FEEDBACK: "0"
+  LR_BRAND_FEATURE_INSTALL_STATS: "0"
 
 jobs:
   build-and-release:
@@ -229,61 +231,6 @@ jobs:
           foreach ($dir in @("安装类", "解压便携类", "单文件工具", "免安装目录")) {
             New-Item -ItemType Directory -Force -Path (Join-Path $apps $dir) | Out-Null
           }
-          $guide = @"
-          LetRecovery 自用软件源与四态软件仓 (custom_apps) 使用说明
-          ==========================================================
-
-          【方式一（最推荐）：软件内可视化配置蓝奏云链接 + 提取码 / 直链】
-          打开 LetRecovery 后，点击以下任意一处入口：
-            1) 左侧【在线下载】->【常用软件】-> 底部【管理我的软件...】
-            2) 或【系统安装】->【高级选项...】->【选择预装应用...】->【管理我的软件...】
-          在弹窗中你可以：
-            - 添加“软件名 + 蓝奏云分享链接 + 提取码”或直接贴入 HTTP/HTTPS 直链；
-            - 点击【批量 / 文件夹导入】，一键读取整个蓝奏云文件夹或批量粘贴多行分享文本；
-            - 支持取消勾选“同时显示官方默认软件源”，列表只显示你的自用软件；
-            - 所有下载均通过 built-in aria2 多线程分片引擎加速完成，配置保存在 custom_apps\user_sources.json；
-            - 默认安装模式为【智能自动识别】：下载后自动判别安装包(MSI/Inno/NSIS)、压缩包套壳安装包、压缩便携目录或单文件工具，全自动部署！
-
-          【方式二：直接放入本地离线软件文件】
-          1. 安装类\       放入 .exe / .msi 安装包（程序会自动识别 Inno/NSIS/MSI/WiX 静默参数）
-          2. 解压便携类\   放入 .7z / .zip / .rar 压缩包（自动解压到目标盘 Program Files 并创建桌面+开始菜单快捷方式）
-          3. 单文件工具\   放入单个绿色 .exe（自动建独立文件夹并创建快捷方式）
-          4. 免安装目录\   放入已经解压好的整个软件文件夹（自动打包带入新系统并创建快捷方式）
-
-          安装位置说明：
-          - 默认装到 D 盘 (D:\Program Files\<软件名>) —— 若目标电脑无本地固定 D 盘，自动安全回退到 C:\Program Files
-          - 也可在界面选择：装到 C 盘 (C:\Program Files) 或手动选择自定义目录。
-          "@
-          [IO.File]::WriteAllText((Join-Path $apps "使用说明.txt"), $guide, [System.Text.UTF8Encoding]::new($true))
-
-          $exampleJson = @'
-          {
-            "items": [
-              {
-                "id": "example-installer",
-                "name": "示例安装器(重命名本文件为catalog.json生效)",
-                "category": "定制安装合集",
-                "local_relative_path": "安装类\\ExampleSetup.exe",
-                "deploy_kind": "installer",
-                "silent_command": "\"{installer}\" /VERYSILENT /NORESTART /DIR=\"{install_dir}\"",
-                "install_subdir": "ExampleApp"
-              },
-              {
-                "id": "example-portable",
-                "name": "示例压缩便携软件",
-                "category": "便携工具合集",
-                "local_relative_path": "解压便携类\\ExamplePortable.7z",
-                "deploy_kind": "archive_portable",
-                "install_subdir": "ExamplePortable",
-                "shortcut_target_rel": "bin\\Example.exe",
-                "shortcut_name": "示例便携工具",
-                "create_desktop_shortcut": true,
-                "create_start_menu_shortcut": true
-              }
-            ]
-          }
-          '@
-          [IO.File]::WriteAllText((Join-Path $apps "catalog.example.json"), $exampleJson, [System.Text.UTF8Encoding]::new($false))
 
       - name: Verify release tree cleanliness
         shell: pwsh
@@ -323,9 +270,11 @@ jobs:
           ### LetRecovery 自用定制版 ($($env:RELEASE_TAG))
 
           #### 定制亮点
-          - **本地四态离线软件仓 (`custom_apps/`)**：支持安装型(`.exe`/`.msi`)、压缩包便携型(`.7z`/`.zip`/`.rar`)、单文件绿色工具(`.exe`)、免安装文件夹四类软件零配置自动识别与首次登录静默部署。
-          - **安装位置自由切换**：选择预装应用窗口支持选择 **默认装到 D 盘 (`D:\Program Files`，无固定 D 盘自动回退 C 盘)**、**装到 C 盘** 或 **自定义目录**。
-          - **防覆盖保护**：已关闭官方自更新覆盖通道，可通过工作流 `Sync Upstream` 一键同步上游 `NORMAL-EX/LetRecovery` 最新特性并自动打包。
+          - **彻底零遥测/零匿名统计**：已全面移除界面“发送匿名统计”开关及正常端/PE/首次登录全链路上报逻辑。
+          - **双镜像页签布局（默认自定义镜像）**：【在线下载】升级为【自定义镜像】（默认激活）|【原版系统镜像】|【常用软件】三页签，支持独立配置并多线程下载部署您的私有系统镜像。
+          - **零原作者软件与可编排分类**：保留 13 组纯净空白软件分类并支持完整增删改查与调序，绝不混入原作者内置软件。
+          - **管理员加密隐藏控制台**：普通界面无任何后台配置入口；按下全局快捷键 ``Ctrl + Shift + M`` 并输入管理员密码即可解锁“总控制台”，配置加密保存至 ``bin\custom_catalog.dat``。
+          - **默认安装盘策略与多线程加速**：内置 ``aria2`` 多线程下载与蓝奏云实时解析引擎，默认安装到 ``D:\Program Files``（无 D 盘时自动回退至 C 盘）。
           "@
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))

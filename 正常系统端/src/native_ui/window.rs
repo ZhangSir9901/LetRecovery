@@ -27,7 +27,9 @@ use windows::Win32::UI::Controls::{
     LVN_ITEMCHANGED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
     NMHDR, NMLISTVIEW, ODT_HEADER,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, IsWindowEnabled, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect,
@@ -41,11 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HSCROLL, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HSCROLL, WM_KEYDOWN,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SIZING, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 use super::controls::{
@@ -87,7 +89,9 @@ use super::pages::progress::{
 use super::pages::tools::{ToolIntent, ToolLabels, ToolsPage};
 use super::preinstall_dialog::{NativePreinstallDialog, PreinstallDialogIntent};
 use super::redraw;
-use super::software_manager_dialog::{NativeSoftwareManagerDialog, SoftwareManagerIntent};
+use super::software_manager_dialog::{
+    AdminAuthIntent, NativeAdminAuthDialog, NativeSoftwareManagerDialog, SoftwareManagerIntent,
+};
 use super::theme::{self, Brushes};
 use super::tool_dialogs::{NativeToolDialog, ToolDialogIntent, ToolDialogKind};
 use super::tool_dialogs_mutating::{
@@ -280,6 +284,7 @@ const WM_AUTO_IMAGE_DISCOVERY_READY: u32 = 0x8008;
 const WM_EASY_CATALOGUE_READY: u32 = 0x8009;
 const WM_REMOTE_IMAGE_INFO_READY: u32 = 0x800a;
 const WM_APP_UPDATE_READY: u32 = 0x800b;
+const WM_OPEN_ADMIN_CONSOLE: u32 = 0x800c;
 const BACKUP_TIMER_ID: usize = 1;
 const DOWNLOAD_TIMER_ID: usize = 2;
 const INSTALL_TIMER_ID: usize = 3;
@@ -3024,6 +3029,8 @@ struct NativeWindow {
     boot_repair_dialog: Option<NativeBootRepairDialog>,
     boot_repair_generation: u64,
     preinstall_dialog: Option<NativePreinstallDialog>,
+    admin_authenticated: bool,
+    admin_auth_dialog: Option<NativeAdminAuthDialog>,
     software_manager_dialog: Option<NativeSoftwareManagerDialog>,
     /// Session-only distinction between an untouched empty default and an operator who explicitly
     /// applied an empty selection. A later dialog open must never re-check applications that the
@@ -3258,6 +3265,8 @@ impl NativeWindow {
             boot_repair_dialog: None,
             boot_repair_generation: 0,
             preinstall_dialog: None,
+            admin_authenticated: false,
+            admin_auth_dialog: None,
             software_manager_dialog: None,
             preinstall_selection_user_set: false,
             appx_dialog: None,
@@ -4315,7 +4324,8 @@ impl NativeWindow {
             hwnd,
             self.font,
             &DownloadLabels {
-                system_tab: &crate::tr!("系统镜像"),
+                custom_system_tab: &crate::tr!("自定义镜像"),
+                system_tab: &crate::tr!("原版系统镜像"),
                 software_tab: &crate::tr!("常用软件"),
                 status_ready: &self.initial_download_status(),
                 name_column: &crate::tr!("名称"),
@@ -4324,12 +4334,16 @@ impl NativeWindow {
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
-                manage_software: &crate::tr!("管理我的软件..."),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
             },
         )?;
         download.apply_theme(self.palette);
+        let _ = self
+            .download_controller
+            .apply_intent(ControllerIntent::SelectCategory(
+                ResourceCategory::CustomSystemImage,
+            ));
         download.replace_software_categories(
             &self.download_controller.software_category_names(),
             self.download_controller.selected_software_category(),
@@ -4471,22 +4485,37 @@ impl NativeWindow {
     }
 
     fn initial_download_status(&self) -> String {
-        #[cfg(feature = "non-elevated-tests")]
-        if self.config.remote_config.is_none() {
-            return crate::tr!("开发预览构建不会发起网络请求，在线资源目录未加载。");
-        }
-        // 在线目录在窗口创建后异步刷新，预加载阶段的 config.remote_config 永远是 None。旧代码据此
-        // 显示“加载超时”，下载页被重建（例如切换语言）时，已经加载成功、表格里有内容的目录也会
-        // 被显示成失败，必须再点一次“刷新”。状态只能来自控制器的真实目录状态。
-        match self.download_controller.state() {
-            CatalogueState::Ready if self.download_controller.rows().is_empty() => {
-                crate::tr!("服务器未返回此分类的可用资源。")
+        match self.download_controller.category() {
+            ResourceCategory::CustomSystemImage => {
+                if self.download_controller.rows().is_empty() {
+                    crate::tr!("当前暂无自定义系统镜像。")
+                } else {
+                    crate::tr!("选择要下载或安装的自定义镜像。")
+                }
             }
-            CatalogueState::Ready => crate::tr!("选择要下载的资源。"),
-            CatalogueState::NotLoaded | CatalogueState::Loading => {
-                crate::tr!("正在刷新在线资源目录...")
+            ResourceCategory::Software => {
+                if self.download_controller.rows().is_empty() {
+                    crate::tr!("当前分类暂无自用软件。")
+                } else {
+                    crate::tr!("选择要下载或安装的常用软件。")
+                }
             }
-            CatalogueState::Failed(message) => message.clone(),
+            ResourceCategory::SystemImage => {
+                #[cfg(feature = "non-elevated-tests")]
+                if self.config.remote_config.is_none() {
+                    return crate::tr!("开发预览构建不会发起网络请求，在线资源目录未加载。");
+                }
+                match self.download_controller.state() {
+                    CatalogueState::Ready if self.download_controller.rows().is_empty() => {
+                        crate::tr!("服务器未返回此分类的可用资源。")
+                    }
+                    CatalogueState::Ready => crate::tr!("选择要下载的资源。"),
+                    CatalogueState::NotLoaded | CatalogueState::Loading => {
+                        crate::tr!("正在刷新在线资源目录...")
+                    }
+                    CatalogueState::Failed(message) => message.clone(),
+                }
+            }
         }
     }
 
@@ -5726,7 +5755,11 @@ impl NativeWindow {
             ] {
                 self.select_page(hwnd, page);
                 let tabs: &[(Option<DownloadTab>, &str)] = if page == Page::Download {
-                    &[(None, ""), (Some(DownloadTab::Software), "-software")]
+                    &[
+                        (None, ""),
+                        (Some(DownloadTab::OfficialSystemImage), "-official"),
+                        (Some(DownloadTab::Software), "-software"),
+                    ]
                 } else {
                     &[(None, "")]
                 };
@@ -5751,7 +5784,7 @@ impl NativeWindow {
                 if page == Page::Download {
                     self.handle_download_intent(
                         hwnd,
-                        DownloadIntent::SelectTab(DownloadTab::SystemImage),
+                        DownloadIntent::SelectTab(DownloadTab::CustomSystemImage),
                     );
                 }
             }
@@ -6784,28 +6817,68 @@ impl NativeWindow {
     }
 
     fn merged_preinstall_categories(&self) -> Vec<crate::download::config::SoftwareCategory> {
-        let (mut merged, include_official) =
-            crate::core::local_software_catalog::scan_all_custom_software_categories();
-        if include_official {
-            merged.extend(self.download_controller.preinstall_software_categories());
-        }
-        merged
+        // 定制版仅展示管理员在总控制台配置或 custom_apps 本地放入的软件，绝不混入作者原版软件。
+        crate::core::local_software_catalog::scan_master_and_local_software_categories(false).1
     }
 
     unsafe fn reload_custom_software_sources(&mut self) {
-        let (categories, include_official) =
-            crate::core::local_software_catalog::scan_all_custom_software_categories();
+        let (catalog, categories, _) =
+            crate::core::local_software_catalog::scan_master_and_local_software_categories(true);
         self.download_controller
-            .set_custom_software_categories(categories, include_official);
+            .set_custom_master_catalog(catalog.enabled_custom_systems(), categories);
         if let Some(page) = &mut self.download_page {
             page.replace_software_categories(
                 &self.download_controller.software_category_names(),
                 self.download_controller.selected_software_category(),
             );
             page.replace_rows(&self.download_controller.rows());
+            if page.selected_tab() == DownloadTab::CustomSystemImage {
+                let status = if self.download_controller.rows().is_empty() {
+                    crate::tr!("当前暂无自定义系统镜像。")
+                } else {
+                    crate::tr!("选择要下载或安装的自定义镜像。")
+                };
+                page.set_status(&status);
+            } else if page.selected_tab() == DownloadTab::Software {
+                let status = if self.download_controller.rows().is_empty() {
+                    crate::tr!("当前分类暂无自用软件。")
+                } else {
+                    crate::tr!("选择要下载或安装的常用软件。")
+                };
+                page.set_status(&status);
+            }
         }
         if self.handles.is_some() {
             self.update_advanced_install_context();
+        }
+    }
+
+    unsafe fn request_open_admin_console(&mut self, hwnd: HWND) {
+        if self.admin_authenticated {
+            self.open_software_manager_dialog(hwnd);
+            return;
+        }
+        if self
+            .admin_auth_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.shell.activate_if_visible())
+        {
+            return;
+        }
+        let catalog = crate::core::local_software_catalog::load_executable_master_catalog();
+        match NativeAdminAuthDialog::create(
+            hwnd,
+            &catalog.admin_salt,
+            &catalog.admin_password_sha256,
+        ) {
+            Ok(mut dialog) => {
+                dialog.show_modeless();
+                self.admin_auth_dialog = Some(dialog);
+                let _ = SetTimer(hwnd, TOOL_DIALOG_TIMER_ID, 100, None);
+            }
+            Err(error) => {
+                log::error!("创建管理员身份验证窗口失败: {error}");
+            }
         }
     }
 
@@ -6817,21 +6890,23 @@ impl NativeWindow {
         {
             return;
         }
-        let sources = crate::core::local_software_catalog::load_executable_user_sources();
-        let initial_location = self
-            .app_config
-            .install_prefs
-            .advanced_options
-            .software_install_location
-            .clone();
-        match NativeSoftwareManagerDialog::create(hwnd, &sources, &initial_location) {
+        let mut catalog = crate::core::local_software_catalog::load_executable_master_catalog();
+        if !crate::core::local_software_catalog::executable_master_catalog_path().is_file() {
+            catalog.location = self
+                .app_config
+                .install_prefs
+                .advanced_options
+                .software_install_location
+                .clone();
+        }
+        match NativeSoftwareManagerDialog::create(hwnd, &catalog) {
             Ok(mut dialog) => {
                 dialog.show_modeless();
                 self.software_manager_dialog = Some(dialog);
                 let _ = SetTimer(hwnd, TOOL_DIALOG_TIMER_ID, 100, None);
             }
             Err(error) => {
-                log::error!("创建软件源与自用软件管理窗口失败: {error}");
+                log::error!("创建隐藏管理总控制台窗口失败: {error}");
             }
         }
     }
@@ -7491,7 +7566,8 @@ impl NativeWindow {
         match intent {
             DownloadIntent::SelectTab(tab) => {
                 let category = match tab {
-                    DownloadTab::SystemImage => ResourceCategory::SystemImage,
+                    DownloadTab::CustomSystemImage => ResourceCategory::CustomSystemImage,
+                    DownloadTab::OfficialSystemImage => ResourceCategory::SystemImage,
                     DownloadTab::Software => ResourceCategory::Software,
                 };
                 let _ = self
@@ -7508,6 +7584,29 @@ impl NativeWindow {
                         self.download_controller.selected_software_category(),
                     );
                     page.replace_rows(&self.download_controller.rows());
+                    match tab {
+                        DownloadTab::CustomSystemImage => {
+                            let status = if self.download_controller.rows().is_empty() {
+                                crate::tr!("当前暂无自定义系统镜像。")
+                            } else {
+                                crate::tr!("选择要下载或安装的自定义镜像。")
+                            };
+                            page.set_status(&status);
+                        }
+                        DownloadTab::OfficialSystemImage => {
+                            page.set_status(&catalogue_status_message(
+                                self.download_controller.state(),
+                            ));
+                        }
+                        DownloadTab::Software => {
+                            let status = if self.download_controller.rows().is_empty() {
+                                crate::tr!("当前分类暂无自用软件。")
+                            } else {
+                                crate::tr!("选择要下载或安装的常用软件。")
+                            };
+                            page.set_status(&status);
+                        }
+                    }
                     for button in page.tabs {
                         let _ = InvalidateRect(button, None, true);
                     }
@@ -7554,9 +7653,6 @@ impl NativeWindow {
                     let _ = SetTimer(hwnd, CATALOGUE_TIMER_ID, 100, None);
                 }
             }
-            DownloadIntent::ManageSoftware => {
-                self.open_software_manager_dialog(hwnd);
-            }
             DownloadIntent::DownloadSelected | DownloadIntent::InstallSelected => {
                 let Some(page) = &self.download_page else {
                     return;
@@ -7594,8 +7690,13 @@ impl NativeWindow {
                             plan.filename,
                             plan.save_directory.display()
                         );
+                        let direct_remote_image = self.download_controller.category()
+                            == ResourceCategory::SystemImage
+                            || (self.download_controller.category()
+                                == ResourceCategory::CustomSystemImage
+                                && !lr_core::lanzou_parser::is_lanzou_url(&plan.url));
                         if intent == DownloadIntent::InstallSelected
-                            && self.download_controller.category() == ResourceCategory::SystemImage
+                            && direct_remote_image
                             && std::path::Path::new(&plan.filename)
                                 .extension()
                                 .and_then(|extension| extension.to_str())
@@ -10385,6 +10486,21 @@ impl NativeWindow {
         } else {
             let _ = KillTimer(hwnd, PE_MAINTENANCE_ANIMATION_TIMER_ID);
         }
+        match self
+            .admin_auth_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.take_intent())
+        {
+            Some(AdminAuthIntent::Authenticated) => {
+                self.admin_auth_dialog = None;
+                self.admin_authenticated = true;
+                self.open_software_manager_dialog(hwnd);
+            }
+            Some(AdminAuthIntent::Cancel) => {
+                self.admin_auth_dialog = None;
+            }
+            None => {}
+        }
         if let Some(dialog) = &mut self.software_manager_dialog {
             dialog.poll_async();
         }
@@ -10393,24 +10509,31 @@ impl NativeWindow {
             .as_mut()
             .and_then(|dialog| dialog.take_intent())
         {
-            Some(SoftwareManagerIntent::Apply { sources, location }) => {
+            Some(SoftwareManagerIntent::Apply { catalog }) => {
                 if let Err(error) =
-                    crate::core::local_software_catalog::save_executable_user_sources(&sources)
+                    crate::core::local_software_catalog::save_executable_master_catalog(&catalog)
                 {
-                    log::error!("保存 user_sources.json 失败: {error:#}");
+                    log::error!("保存 custom_catalog.dat 失败: {error:#}");
                     if let Some(page) = &self.download_page {
-                        page.set_status(&crate::tr!("保存自用软件配置失败：{}", error));
+                        page.set_status(&crate::tr!("保存隐藏控制台配置失败：{}", error));
                     }
                 } else if let Some(page) = &self.download_page {
+                    let sw_count: usize = catalog
+                        .software_categories
+                        .iter()
+                        .map(|c| c.items.len())
+                        .sum();
                     page.set_status(&crate::tr!(
-                        "已保存 {} 款自用软件配置并更新安装目录偏好。",
-                        sources.items.len()
+                        "已加密保存 {} 个自定义镜像、{} 个分类共 {} 款自用软件。",
+                        catalog.custom_systems.len(),
+                        catalog.software_categories.len(),
+                        sw_count
                     ));
                 }
                 self.app_config
                     .install_prefs
                     .advanced_options
-                    .software_install_location = location.clone();
+                    .software_install_location = catalog.location.clone();
                 if let Err(error) = self.app_config.save() {
                     log::warn!("保存预装软件安装路径配置失败: {error}");
                 }
@@ -10418,7 +10541,7 @@ impl NativeWindow {
                 self.reload_custom_software_sources();
                 let updated_cats = self.merged_preinstall_categories();
                 if let Some(pre) = &mut self.preinstall_dialog {
-                    pre.reload_categories_and_location(updated_cats, &location);
+                    pre.reload_categories_and_location(updated_cats, &catalog.location);
                 }
             }
             Some(SoftwareManagerIntent::Close) => self.software_manager_dialog = None,
@@ -11648,6 +11771,7 @@ impl NativeWindow {
             || self.driver_transfer_dialog.is_some()
             || self.boot_repair_dialog.is_some()
             || self.preinstall_dialog.is_some()
+            || self.admin_auth_dialog.is_some()
             || self.software_manager_dialog.is_some()
             || self.appx_dialog.is_some()
             || self.nvidia_dialog.is_some()
@@ -12744,7 +12868,9 @@ impl NativeWindow {
             self.download_controller.fail_refresh(error.clone());
             self.reload_custom_software_sources();
             if let Some(page) = &self.download_page {
-                page.set_status(&catalogue_status_message(self.download_controller.state()));
+                if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                    page.set_status(&catalogue_status_message(self.download_controller.state()));
+                }
             }
             return;
         }
@@ -12794,7 +12920,9 @@ impl NativeWindow {
                 self.download_controller.selected_software_category(),
             );
             page.replace_rows(&self.download_controller.rows());
-            page.set_status(&catalogue_status_message(self.download_controller.state()));
+            if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                page.set_status(&catalogue_status_message(self.download_controller.state()));
+            }
         }
         self.update_advanced_install_context();
 
@@ -13967,7 +14095,8 @@ impl NativeWindow {
         }
         if let Some(page) = &self.download_page {
             page.relocalize(&DownloadLabels {
-                system_tab: &crate::tr!("系统镜像"),
+                custom_system_tab: &crate::tr!("自定义镜像"),
+                system_tab: &crate::tr!("原版系统镜像"),
                 software_tab: &crate::tr!("常用软件"),
                 status_ready: &self.initial_download_status(),
                 name_column: &crate::tr!("名称"),
@@ -13976,7 +14105,6 @@ impl NativeWindow {
                 save_path: &crate::tr!("保存位置:"),
                 browse: &crate::tr!("浏览..."),
                 refresh: &crate::tr!("刷新"),
-                manage_software: &crate::tr!("管理我的软件..."),
                 download: &crate::tr!("下载"),
                 install: &crate::tr!("安装"),
             });
@@ -14975,6 +15103,16 @@ fn run_with_presentation(
         }
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let is_repeat = (message.lParam.0 & (1 << 30)) != 0;
+            if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN)
+                && !is_repeat
+                && message.wParam.0 == ('M' as usize)
+                && GetKeyState(VK_CONTROL.0 as i32) < 0
+                && GetKeyState(VK_SHIFT.0 as i32) < 0
+            {
+                let _ = PostMessageW(hwnd, WM_OPEN_ADMIN_CONSOLE, WPARAM(0), LPARAM(0));
+                continue;
+            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -15549,6 +15687,12 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_OPEN_ADMIN_CONSOLE => {
+            if let Some(state) = state {
+                state.request_open_admin_console(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_EASY_CATALOGUE_READY => {
             if let Some(state) = state {
                 let message = Box::from_raw(lparam.0 as *mut EasyCatalogueMessage);
@@ -15594,17 +15738,9 @@ unsafe extern "system" fn window_proc(
                     }
                     return LRESULT(0);
                 }
-                if command_id == super::preinstall_dialog::ID_PREINSTALL_MANAGE_SOFTWARE {
-                    if notification == BN_CLICKED as u16 {
-                        state.open_software_manager_dialog(hwnd);
-                    }
-                    return LRESULT(0);
-                }
                 if NativeSoftwareManagerDialog::owns_command(command_id) {
-                    if notification == BN_CLICKED as u16 {
-                        if let Some(dialog) = &mut state.software_manager_dialog {
-                            dialog.handle_command(hwnd, command_id);
-                        }
+                    if let Some(dialog) = &mut state.software_manager_dialog {
+                        dialog.handle_command(hwnd, command_id, notification);
                     }
                     return LRESULT(0);
                 }
@@ -16267,7 +16403,7 @@ unsafe extern "system" fn window_proc(
                         )
                     {
                         if let Some(dialog) = &mut state.software_manager_dialog {
-                            dialog.handle_list_selection_changed();
+                            dialog.handle_list_selection_changed(header.hwndFrom);
                         }
                     }
                 } else if header.code == LVN_ITEMCHANGED
