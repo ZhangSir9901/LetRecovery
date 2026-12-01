@@ -1,3 +1,4 @@
+//! 本文件核心作用：正常系统端程序主入口、命令行路由、权限与环境预检及原生窗口启动调度。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
@@ -635,19 +636,12 @@ fn main() -> anyhow::Result<()> {
 
     log::info!("系统组件检查通过");
 
-    // 首次启动：问候用户、选择使用模式并同意用户协议。PE 中运行的正常端由维护人员使用，不显示。
+    // 默认直接以正常模式启动，不再弹出首次启动欢迎与协议确认窗口。
     #[cfg(not(feature = "non-elevated-tests"))]
     let app_config = {
         let mut app_config = app_config;
-        if app_config.needs_welcome() && !core::disk::DiskManager::is_pe_environment() {
-            match native_ui::welcome::run() {
-                Ok(Some(mode)) => app_config.complete_welcome(mode),
-                Ok(None) => {
-                    log::info!("用户没有同意用户协议，程序退出");
-                    return Ok(());
-                }
-                Err(error) => log::warn!("无法显示首次启动欢迎页，本次跳过: {error}"),
-            }
+        if app_config.needs_welcome() {
+            app_config.complete_welcome(core::app_config::UiMode::Normal);
         }
         app_config
     };

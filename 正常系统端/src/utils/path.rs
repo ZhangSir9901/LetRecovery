@@ -1,3 +1,4 @@
+//! 本文件核心作用：提供正常系统端程序目录、受管缓存目录及默认下载保存目录（d:\sys）解析。
 use std::path::PathBuf;
 
 /// 获取程序所在目录
@@ -52,4 +53,35 @@ pub fn get_diskpart_scripts_dir() -> PathBuf {
 /// 获取 uefiseven 目录路径（bin/uefiseven）
 pub fn get_uefiseven_dir() -> PathBuf {
     get_bin_dir().join("uefiseven")
+}
+
+/// 根据本机是否存在 D 盘返回默认下载保存目录（有 D 盘返回 `d:\sys`，否则回退 `c:\sys`）。
+pub fn default_download_dir_for_d_drive(has_d_drive: bool) -> PathBuf {
+    if has_d_drive {
+        PathBuf::from(r"d:\sys")
+    } else {
+        PathBuf::from(r"c:\sys")
+    }
+}
+
+/// 获取系统镜像与软件下载的统一默认保存目录（优先 `d:\sys`）。
+pub fn get_default_download_dir() -> PathBuf {
+    default_download_dir_for_d_drive(std::path::Path::new(r"D:\").exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_download_dir_prefers_d_sys_with_c_fallback() {
+        assert_eq!(
+            default_download_dir_for_d_drive(true),
+            PathBuf::from(r"d:\sys")
+        );
+        assert_eq!(
+            default_download_dir_for_d_drive(false),
+            PathBuf::from(r"c:\sys")
+        );
+    }
 }

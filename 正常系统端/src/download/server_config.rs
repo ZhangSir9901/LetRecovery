@@ -227,15 +227,84 @@ impl RemoteConfig {
         config
     }
 
-    /// 获取 v4 单文件目录。v4 是唯一受支持的远程目录协议。
+    /// 并行获取 v4 单文件目录与微软官方 MCT 商业版目录。
     fn fetch_config() -> Result<RemoteConfigContents> {
+        let (v4_result, mct_result) = std::thread::scope(|scope| {
+            let mct_handle = scope.spawn(crate::download::microsoft_catalog::fetch_current_systems);
+            let v4_handle = scope.spawn(Self::fetch_v4_with_fallback);
+            let mct = mct_handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Microsoft MCT fetch thread panicked")));
+            let v4 = v4_handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("v4 catalogue fetch thread panicked")));
+            (v4, mct)
+        });
+
+        let official_systems = match mct_result {
+            Ok(list) => list,
+            Err(error) => {
+                log::warn!(
+                    "微软官方 MCT 商业版目录暂时不可用，继续使用精筛后的 API 目录: {error:#}"
+                );
+                Vec::new()
+            }
+        };
+
+        let mut contents = match v4_result {
+            Ok(contents) => contents,
+            Err(v4_error) => {
+                let err_text = format!("{v4_error:#}");
+                if !is_clock_related_tls_error(&err_text) && !official_systems.is_empty() {
+                    let curated = curate_official_system_images(official_systems, Vec::new());
+                    if !curated.is_empty() {
+                        log::warn!(
+                            "v4 目录暂时不可用（{err_text}），已降级为纯微软官方商业版系统目录（{} 条）",
+                            curated.len()
+                        );
+                        let dl_json = serde_json::to_string(&curated)
+                            .context("serialize official system image catalogue")?;
+                        return Ok((
+                            None,
+                            Some(dl_json),
+                            None,
+                            None,
+                            None,
+                            SystemImageMode::Microsoft,
+                            HashMap::new(),
+                        ));
+                    }
+                }
+                return Err(v4_error);
+            }
+        };
+
+        let api_systems = contents
+            .1
+            .as_deref()
+            .map(crate::download::config::ConfigManager::parse_system_list)
+            .unwrap_or_default();
+        let _mode = contents.5;
+        let resolved_systems = curate_official_system_images(official_systems, api_systems);
+        if resolved_systems.is_empty() {
+            anyhow::bail!("{}", tr!("系统镜像目录为空"));
+        }
+        contents.1 = Some(
+            serde_json::to_string(&resolved_systems)
+                .context("serialize resolved system image catalogue")?,
+        );
+        log::info!("远程资源目录已通过 v4 与微软 MCT 并发加载完成");
+        Ok(contents)
+    }
+
+    fn fetch_v4_with_fallback() -> Result<RemoteConfigContents> {
         let native_client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .context(tr!("创建 HTTP 客户端失败"))?;
 
-        let mut contents = match Self::fetch_v4_config(&native_client) {
-            Ok(contents) => contents,
+        match Self::fetch_v4_config(&native_client) {
+            Ok(contents) => Ok(contents),
             Err(native_error) => {
                 // Windows 7 frequently has a stale WinHTTP/IE proxy or a Schannel installation
                 // without a currently usable TLS credential chain. This retry is deliberately
@@ -256,34 +325,9 @@ impl RemoteConfig {
                         "{}; system TLS/proxy error: {native_error:#}; direct rustls error: {direct_error:#}",
                         tr!("v4 远程资源目录不可用")
                     )
-                })?
+                })
             }
-        };
-        let api_systems = contents
-            .1
-            .as_deref()
-            .map(crate::download::config::ConfigManager::parse_system_list)
-            .unwrap_or_default();
-        let _mode = contents.5;
-        let official_systems = match crate::download::microsoft_catalog::fetch_current_systems() {
-            Ok(list) => list,
-            Err(error) => {
-                log::warn!(
-                    "微软官方 MCT 商业版目录暂时不可用，继续使用精筛后的 API 目录: {error:#}"
-                );
-                Vec::new()
-            }
-        };
-        let resolved_systems = curate_official_system_images(official_systems, api_systems);
-        if resolved_systems.is_empty() {
-            anyhow::bail!("{}", tr!("系统镜像目录为空"));
         }
-        contents.1 = Some(
-            serde_json::to_string(&resolved_systems)
-                .context("serialize resolved system image catalogue")?,
-        );
-        log::info!("远程资源目录已通过 v4 单请求加载");
-        Ok(contents)
     }
 
     /// A certificate that is "not yet valid" or "expired" almost always means the local clock is

@@ -77,35 +77,57 @@ struct ProductImage {
 }
 
 /// Fetches the current official Simplified-Chinese business (`CLIENTBUSINESS_VOL`: Pro/Enterprise)
-/// ESD catalogue from Microsoft's live dynamic and official fwlink MCT feeds.
+/// ESD catalogue concurrently from Microsoft's live dynamic and official fwlink MCT feeds.
 ///
-/// Each feed is queried independently so one transient upstream failure does not hide the others;
-/// fails closed only when every source fails or yields zero business ESD entries.
+/// Each feed runs on its own scoped thread so network latency across the three endpoints does not
+/// accumulate serially; fails closed only when every source fails or yields zero business ESD entries.
 pub fn fetch_current_systems() -> Result<Vec<OnlineSystem>> {
     let client = build_client()?;
+    let (res_dynamic, res_24h2, res_win10) = std::thread::scope(|scope| {
+        let h_dynamic = scope.spawn(|| {
+            fetch_windows_11_cab_location(&client)
+                .context("query Microsoft dynamic Windows 11 products.cab metadata")
+                .and_then(|loc| {
+                    fetch_and_parse_products_cab(&client, &loc)
+                        .context("read Microsoft dynamic Windows 11 products.cab")
+                })
+        });
+        let h_24h2 = scope.spawn(|| {
+            fetch_legacy_products_cab(&client, WINDOWS_11_24H2_PRODUCTS_CAB)
+                .context("read Microsoft Win11 24H2 products.cab")
+        });
+        let h_win10 = scope.spawn(|| {
+            fetch_legacy_products_cab(&client, WINDOWS_10_PRODUCTS_CAB)
+                .context("read Microsoft Win10 22H2 products.cab")
+        });
+        (
+            h_dynamic
+                .join()
+                .map_err(|_| anyhow::anyhow!("Microsoft dynamic Win11 thread panicked"))
+                .and_then(|r| r),
+            h_24h2
+                .join()
+                .map_err(|_| anyhow::anyhow!("Microsoft Win11 24H2 thread panicked"))
+                .and_then(|r| r),
+            h_win10
+                .join()
+                .map_err(|_| anyhow::anyhow!("Microsoft Win10 22H2 thread panicked"))
+                .and_then(|r| r),
+        )
+    });
+
     let mut collected: Vec<ProductImage> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    match fetch_windows_11_cab_location(&client)
-        .context("query Microsoft dynamic Windows 11 products.cab metadata")
-        .and_then(|loc| {
-            fetch_and_parse_products_cab(&client, &loc)
-                .context("read Microsoft dynamic Windows 11 products.cab")
-        }) {
+    match res_dynamic {
         Ok(list) => collected.extend(list),
         Err(error) => {
             log::warn!("微软动态 Win11 商业版目录拉取失败: {error:#}");
             errors.push(format!("Win11 dynamic: {error:#}"));
         }
     }
-
-    for (label, cab_url) in [
-        ("Win11 24H2", WINDOWS_11_24H2_PRODUCTS_CAB),
-        ("Win10 22H2", WINDOWS_10_PRODUCTS_CAB),
-    ] {
-        match fetch_legacy_products_cab(&client, cab_url)
-            .with_context(|| format!("read Microsoft {label} products.cab"))
-        {
+    for (label, res) in [("Win11 24H2", res_24h2), ("Win10 22H2", res_win10)] {
+        match res {
             Ok(list) => collected.extend(list),
             Err(error) => {
                 log::warn!("微软 {label} 官方商业版目录拉取失败: {error:#}");

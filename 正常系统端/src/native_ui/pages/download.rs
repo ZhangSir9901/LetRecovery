@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
 use windows::Win32::UI::Controls::{
     LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVITEMW, LVM_INSERTCOLUMNW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOCOLUMNHEADER,
@@ -470,6 +470,7 @@ impl DownloadPage {
             set_subitem(self.resources, row_index as i32, 2, &row.size);
         }
         self.update_column_widths(self.list_width.get(), self.dpi.get());
+        let _ = InvalidateRect(self.resources, None, true);
     }
 
     pub unsafe fn replace_software_categories(&self, categories: &[String], selected: usize) {

@@ -4368,7 +4368,14 @@ impl NativeWindow {
             self.download_controller.selected_software_category(),
         );
         download.replace_rows(&self.download_controller.rows());
-        let default_download_path = crate::utils::path::get_exe_dir().join("downloads");
+        let default_download_path = crate::utils::path::get_default_download_dir();
+        #[cfg(not(feature = "non-elevated-tests"))]
+        if let Err(error) = std::fs::create_dir_all(&default_download_path) {
+            log::warn!(
+                "初始化默认下载目录 {} 失败: {error}",
+                default_download_path.display()
+            );
+        }
         set_text(download.save_path, &default_download_path.to_string_lossy());
         self.download_page = Some(download);
         self.reload_custom_software_sources();
@@ -7247,13 +7254,15 @@ impl NativeWindow {
 
     unsafe fn browse_for_image(&mut self, hwnd: HWND) {
         self.auto_image_discovery_pending = false;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                crate::tr!("系统镜像"),
-                &["wim", "esd", "swm", "gho", "ghs", "iso"],
-            )
-            .pick_file()
-        {
+        let mut dialog = rfd::FileDialog::new().add_filter(
+            crate::tr!("系统镜像"),
+            &["wim", "esd", "swm", "gho", "ghs", "iso"],
+        );
+        let default_dir = crate::utils::path::get_default_download_dir();
+        if default_dir.is_dir() {
+            dialog = dialog.set_directory(&default_dir);
+        }
+        if let Some(path) = dialog.pick_file() {
             self.load_image_path(hwnd, path);
         }
     }
@@ -7337,8 +7346,7 @@ impl NativeWindow {
                 let manually_allowed_http = path.to_ascii_lowercase().starts_with("http://");
                 let allow_insecure_http =
                     self.app_config.allow_insecure_http_downloads || manually_allowed_http;
-                let download_directory = dirs::download_dir()
-                    .unwrap_or_else(|| std::env::temp_dir().join("LetRecovery"));
+                let download_directory = crate::utils::path::get_default_download_dir();
                 match crate::core::native_download_controller::plan_remote_system_image(
                     path,
                     download_directory,
@@ -7756,6 +7764,46 @@ impl NativeWindow {
             .collect()
     }
 
+    #[cfg_attr(feature = "non-elevated-tests", allow(unused_variables))]
+    unsafe fn start_remote_catalogue_refresh(&mut self, hwnd: HWND) {
+        if self.catalogue_messages.is_some() {
+            if let Some(page) = &self.download_page {
+                if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                    page.set_status(&catalogue_status_message(self.download_controller.state()));
+                }
+            }
+            return;
+        }
+        let _ = self
+            .download_controller
+            .apply_intent(ControllerIntent::RefreshCatalogue);
+        if let Some(page) = &self.download_page {
+            if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                page.set_status(&catalogue_status_message(self.download_controller.state()));
+            }
+        }
+        #[cfg(feature = "non-elevated-tests")]
+        {
+            let message = crate::tr!("开发预览构建不会发起网络请求。");
+            self.download_controller.fail_refresh(message);
+            if let Some(page) = &self.download_page {
+                if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                    page.set_status(&catalogue_status_message(self.download_controller.state()));
+                }
+            }
+        }
+        #[cfg(not(feature = "non-elevated-tests"))]
+        {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ =
+                    sender.send(crate::download::server_config::RemoteConfig::load_from_server());
+            });
+            self.catalogue_messages = Some(receiver);
+            let _ = SetTimer(hwnd, CATALOGUE_TIMER_ID, 100, None);
+        }
+    }
+
     unsafe fn handle_download_intent(&mut self, hwnd: HWND, intent: DownloadIntent) {
         match intent {
             DownloadIntent::SelectTab(tab) => {
@@ -7805,13 +7853,33 @@ impl NativeWindow {
                         let _ = InvalidateRect(button, None, true);
                     }
                 }
+                #[cfg(not(feature = "non-elevated-tests"))]
+                if tab == DownloadTab::OfficialSystemImage
+                    && matches!(
+                        self.download_controller.state(),
+                        CatalogueState::NotLoaded | CatalogueState::Failed(_)
+                    )
+                    && self.catalogue_messages.is_none()
+                {
+                    self.start_remote_catalogue_refresh(hwnd);
+                }
                 self.sync_download_breathing_dots();
                 self.update_breathing_timer(hwnd);
                 redraw::resume_client(hwnd, transition);
                 redraw::ui_detail_dump_children(hwnd, "下载页切换标签后可见子窗口");
             }
             DownloadIntent::BrowseSaveFolder => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                let mut dialog = rfd::FileDialog::new();
+                let current_or_default = self
+                    .download_page
+                    .as_ref()
+                    .map(|page| PathBuf::from(get_text(page.save_path).trim().to_owned()))
+                    .filter(|path| path.is_dir())
+                    .unwrap_or_else(crate::utils::path::get_default_download_dir);
+                if current_or_default.is_dir() {
+                    dialog = dialog.set_directory(&current_or_default);
+                }
+                if let Some(path) = dialog.pick_folder() {
                     if let Some(page) = &self.download_page {
                         set_text(page.save_path, &path.to_string_lossy());
                     }
@@ -7828,38 +7896,16 @@ impl NativeWindow {
                     self.reload_custom_software_sources();
                     self.spawn_software_link_probes(hwnd);
                     self.update_breathing_timer(hwnd);
+                    #[cfg(not(feature = "non-elevated-tests"))]
+                    if !matches!(self.download_controller.state(), CatalogueState::Ready)
+                        && self.catalogue_messages.is_none()
+                    {
+                        self.start_remote_catalogue_refresh(hwnd);
+                    }
                     return;
                 }
                 self.reload_custom_software_sources();
-                if self.catalogue_messages.is_some() {
-                    return;
-                }
-                let _ = self
-                    .download_controller
-                    .apply_intent(ControllerIntent::RefreshCatalogue);
-                if let Some(page) = &self.download_page {
-                    page.set_status(&catalogue_status_message(self.download_controller.state()));
-                }
-                #[cfg(feature = "non-elevated-tests")]
-                {
-                    let message = crate::tr!("开发预览构建不会发起网络请求。");
-                    self.download_controller.fail_refresh(message);
-                    if let Some(page) = &self.download_page {
-                        page.set_status(&catalogue_status_message(
-                            self.download_controller.state(),
-                        ));
-                    }
-                }
-                #[cfg(not(feature = "non-elevated-tests"))]
-                {
-                    let (sender, receiver) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = sender
-                            .send(crate::download::server_config::RemoteConfig::load_from_server());
-                    });
-                    self.catalogue_messages = Some(receiver);
-                    let _ = SetTimer(hwnd, CATALOGUE_TIMER_ID, 100, None);
-                }
+                self.start_remote_catalogue_refresh(hwnd);
             }
             DownloadIntent::DownloadSelected | DownloadIntent::InstallSelected => {
                 if matches!(
@@ -7995,8 +8041,7 @@ impl NativeWindow {
                         partition_size_bytes: partition.partition_size_bytes,
                         stable_identity: partition.stable_identity,
                     });
-                let download_directory = dirs::download_dir()
-                    .unwrap_or_else(|| std::env::temp_dir().join("LetRecovery"));
+                let download_directory = crate::utils::path::get_default_download_dir();
                 match self.easy_controller.start_install_intent(
                     system_partition,
                     &download_directory,
@@ -13077,7 +13122,11 @@ impl NativeWindow {
                 let error = crate::tr!("远程资源目录加载线程异常结束，请重试。");
                 self.download_controller.fail_refresh(error.clone());
                 if let Some(page) = &self.download_page {
-                    page.set_status(&catalogue_status_message(self.download_controller.state()));
+                    if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                        page.set_status(&catalogue_status_message(
+                            self.download_controller.state(),
+                        ));
+                    }
                 }
                 return;
             }
@@ -13144,9 +13193,13 @@ impl NativeWindow {
                 &self.download_controller.software_category_names(),
                 self.download_controller.selected_software_category(),
             );
-            page.replace_rows(&self.download_controller.rows());
             if page.selected_tab() == DownloadTab::OfficialSystemImage {
+                page.replace_rows(&self.download_controller.rows());
                 page.set_status(&catalogue_status_message(self.download_controller.state()));
+                let _ = InvalidateRect(page.resources, None, true);
+                if self.page == Page::Download {
+                    redraw::invalidate_client_tree(hwnd);
+                }
             }
         }
         self.update_advanced_install_context();
@@ -15393,7 +15446,10 @@ unsafe extern "system" fn window_proc(
                 #[cfg(not(feature = "non-elevated-tests"))]
                 state.request_auto_image_discovery(hwnd);
                 #[cfg(not(feature = "non-elevated-tests"))]
-                state.handle_download_intent(hwnd, DownloadIntent::RefreshCatalogue);
+                {
+                    state.start_remote_catalogue_refresh(hwnd);
+                    state.update_breathing_timer(hwnd);
+                }
                 #[cfg(not(feature = "non-elevated-tests"))]
                 state.request_app_update_check(hwnd);
             }
