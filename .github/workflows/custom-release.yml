@@ -157,6 +157,19 @@ jobs:
           Copy-Item -LiteralPath "assets\release\bin\dprk_easter_egg.mp3" -Destination "pkg\bin\dprk_easter_egg.mp3" -Force
           Copy-Item -LiteralPath "assets\release\bin\offreg.dll" -Destination "pkg\bin\offreg.dll" -Force
 
+          $catalogSrc = "assets\release\bin\custom_catalog.dat"
+          $catalogDst = "pkg\bin\custom_catalog.dat"
+          if (-not (Test-Path -LiteralPath $catalogSrc -PathType Leaf)) {
+            throw "Missing pre-bundled encrypted catalog: $catalogSrc"
+          }
+          Copy-Item -LiteralPath $catalogSrc -Destination $catalogDst -Force
+          $hashSrc = (Get-FileHash -LiteralPath $catalogSrc -Algorithm SHA256).Hash
+          $hashDst = (Get-FileHash -LiteralPath $catalogDst -Algorithm SHA256).Hash
+          if ($hashSrc -ne $hashDst -or (Get-Item -LiteralPath $catalogDst).Length -le 0) {
+            throw "Pre-bundled custom_catalog.dat copy verification failed"
+          }
+          Write-Host "Bundled preconfigured custom_catalog.dat (SHA-256: $hashDst)"
+
       - name: Bundle 7-Zip CLI extractor into pkg/bin/7z_cli
         shell: pwsh
         run: |
@@ -269,12 +282,11 @@ jobs:
           $notes = @"
           ### LetRecovery 自用定制版 ($($env:RELEASE_TAG))
 
-          #### 定制亮点
-          - **软件统一「链接 + 可选提取码」极简模式**：所有软件统一使用“名称 + 分享/官方链接 + 可选提取码”管理；点击“打开链接”或双击行自动复制提取码（如有）并用默认浏览器打开，彻底告别复杂安装参数。
-          - **蓝奏多域名自动防封切换与可维护域名池**：内置 13+ 蓝奏活跃备用域名自动轮询自愈，支持在管理员控制台自定义扩展备用域名，自动规避失效或被屏蔽主域。
-          - **列表实时小呼吸灯探活**：常用软件列表左侧自带实时状态呼吸灯（蓝=检测中、绿=链接有效/已切换可用域名、黄=防爬或受限请手动打开、红=分享已失效或不可达），一目了然。
-          - **双镜像页签布局（默认自定义镜像）**：【在线下载】采用【自定义镜像】（默认激活）|【原版系统镜像】|【常用软件】三页签；系统镜像保留 `aria2` 多线程下载与一键安装部署。
-          - **彻底零遥测/零匿名统计与隐藏控制台**：移除全部匿名统计上传；默认界面纯洁无配置入口，按下 ``Ctrl + Shift + M`` 输入管理员密码即可解锁控制台，配置加密保存至 ``bin\custom_catalog.dat``。
+          #### 定制亮点 (v5)
+          - **开箱内置全套自定义系统与软件配置库**：已将您配好的加密配置文件内置入包并释放至 ``bin\custom_catalog.dat``，今后每次更新版本解压即可直接自带全套系统与软件链接，彻底告别重复配置；控制台第 3 页签还新增 **「定位配置文件 / 导出配置备份 / 导入配置备份」**。
+          - **自定义系统 & 常用软件统一「单击列表即打开」极简交互**：【自定义镜像】（默认）与【常用软件】统一改为“名称 + 提取码 + 链接状态”三列列表并去掉多余的“保存位置 / 下载 / 安装 / 打开链接”按钮；**左键单击列表行**即自动复制提取码（如有）并调用默认浏览器打开（带 600ms 防误触连击），列表底部横向滚动条已消除；仅【原版系统镜像】保留 ``aria2`` 多线程下载与安装控件。
+          - **彻底修复列表小呼吸灯探活准确率**：新增 ``gzip`` 响应解压支持、蓝奏云 `www.lanzoum.com` / `lanzout` / `lanzouu` 及防封伪装域名识别与自定义子域优先轮换，消除蓝奏文件夹（``/b0...``）及动态官网页误报红灯问题。
+          - **彻底零遥测/零匿名统计与隐藏控制台**：移除全部匿名统计上传；默认界面纯洁无后台入口，按下 ``Ctrl + Shift + M`` 输入管理员密码即可解锁总控制台。
           "@
           $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))

@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use flate2::read::GzDecoder;
 use reqwest::blocking::Client;
 use reqwest::header::{
-    ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, RANGE, REFERER,
-    SET_COOKIE, USER_AGENT,
+    ACCEPT_LANGUAGE, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN,
+    RANGE, REFERER, SET_COOKIE, USER_AGENT,
 };
 use reqwest::redirect::Policy;
 use reqwest::Url;
@@ -190,6 +191,9 @@ fn fetch_with_host_fallback(
                 SharePageVerdict::AntiBotChallenge => {
                     return Ok((effective_url, html));
                 }
+                SharePageVerdict::UnrecognizedPage => {
+                    last_err = Some(anyhow::anyhow!("域名 {effective_url} 未返回有效蓝奏页面"));
+                }
             },
             Err(err) => {
                 last_err = Some(err);
@@ -200,9 +204,67 @@ fn fetch_with_host_fallback(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("所有蓝奏云镜像域名均无法连接")))
 }
 
-/// 探测任意软件分享链接有效性：
-/// - 蓝奏云链接会自动尝试原域名、上次成功域名、管理员新增备用域名及内置 13 组活跃镜像域名；
-/// - 非蓝奏云直链/官网页会采用有界 Range 请求检测可达性与常见网盘失效提示。
+fn decode_response_body_bytes(raw: &[u8], is_gzip_header: bool, max_decoded: usize) -> String {
+    if is_gzip_header || raw.starts_with(&[0x1f, 0x8b]) {
+        let mut decoded = Vec::with_capacity(raw.len().saturating_mul(2));
+        let mut decoder = GzDecoder::new(raw).take(max_decoded as u64);
+        let _ = decoder.read_to_end(&mut decoded);
+        if !decoded.is_empty() {
+            return String::from_utf8_lossy(&decoded).into_owned();
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+fn read_response_text_bounded(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    let is_gzip_header = resp
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| enc.to_ascii_lowercase().contains("gzip"));
+    let mut raw = Vec::with_capacity(max_bytes.min(32 * 1024));
+    let _ = resp.take(max_bytes as u64).read_to_end(&mut raw)?;
+    Ok(decode_response_body_bytes(
+        &raw,
+        is_gzip_header,
+        max_bytes.saturating_mul(4),
+    ))
+}
+
+fn should_send_range_probe(raw_url: &str) -> bool {
+    let path_part = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        ".exe", ".msi", ".zip", ".7z", ".rar", ".iso", ".wim", ".esd", ".gho", ".apk", ".dmg",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext))
+}
+
+fn contains_dead_share_phrase(text: &str) -> Option<&'static str> {
+    [
+        "分享的文件已经被取消",
+        "文件取消分享了",
+        "该分享已失效",
+        "此链接分享内容可能因为涉及侵权",
+        "啊哦，你来晚了",
+        "文件不存在",
+        "分享已取消",
+    ]
+    .into_iter()
+    .find(|phrase| text.contains(phrase))
+}
+
+/// 探测任意软件或自定义系统网页链接有效性：
+/// - 蓝奏云与伪装域名链接会自动尝试原域名、上次成功域名、管理员新增备用域名及内置活跃镜像域名；
+/// - 正确解压 `gzip` 压缩 HTML，并识别蓝奏文件夹准入页，避免误报红灯；
+/// - 非蓝奏云网页使用标准 GET（仅二进制直链后缀附带 Range），偶发超时自动重试一次。
 pub fn probe_software_link(
     raw_url: &str,
     _extraction_code: &str,
@@ -226,9 +288,9 @@ pub fn probe_software_link(
 
     if is_lanzou_url_with_custom(trimmed, custom_lanzou_domains) {
         let Ok(client) = Client::builder()
-            .redirect(Policy::limited(5))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(8))
+            .redirect(Policy::limited(6))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
             .user_agent(BROWSER_USER_AGENT)
             .build()
         else {
@@ -243,8 +305,9 @@ pub fn probe_software_link(
         let preferred = read_preferred_lanzou_host();
         let candidates =
             candidate_lanzou_urls(trimmed, custom_lanzou_domains, preferred.as_deref());
+        let mut saw_warning: Option<String> = None;
 
-        for candidate in candidates.into_iter().take(8) {
+        for (attempt, candidate) in candidates.into_iter().take(10).enumerate() {
             let Ok(resp) = client
                 .get(&candidate)
                 .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
@@ -252,15 +315,18 @@ pub fn probe_software_link(
             else {
                 continue;
             };
-            if !resp.status().is_success() {
-                continue;
-            }
+            let status = resp.status();
             let final_url = resp.url().to_string();
-            let mut body_bytes = Vec::with_capacity(16 * 1024);
-            if resp.take(64 * 1024).read_to_end(&mut body_bytes).is_err() {
+            if matches!(status.as_u16(), 401 | 403 | 429 | 503) {
+                saw_warning.get_or_insert(final_url);
                 continue;
             }
-            let html = String::from_utf8_lossy(&body_bytes);
+            if !status.is_success() {
+                continue;
+            }
+            let Ok(html) = read_response_text_bounded(resp, 64 * 1024) else {
+                continue;
+            };
             match classify_lanzou_share_html(&html) {
                 SharePageVerdict::DeadShare(reason) => {
                     return SoftwareLinkProbeOutcome {
@@ -269,31 +335,43 @@ pub fn probe_software_link(
                         detail: format!("分享已失效（{reason}）"),
                     };
                 }
-                SharePageVerdict::AntiBotChallenge => {
-                    return SoftwareLinkProbeOutcome {
-                        health: SoftwareLinkHealth::Warning,
-                        effective_url: final_url,
-                        detail: "源站风控校验，点击可在浏览器打开".to_owned(),
-                    };
-                }
                 SharePageVerdict::ValidShare => {
-                    remember_preferred_lanzou_host(&final_url);
+                    if is_lanzou_url(&final_url) {
+                        remember_preferred_lanzou_host(&final_url);
+                    }
                     let final_host = Url::parse(&final_url)
                         .ok()
                         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
                         .unwrap_or_default();
-                    let detail = if !final_host.is_empty() && final_host != orig_host {
-                        format!("有效（已切换 {final_host}）")
+                    let (effective_url, detail) = if attempt == 0 {
+                        (trimmed.to_owned(), "链接有效".to_owned())
                     } else {
-                        "链接有效".to_owned()
+                        let label = if !final_host.is_empty() && final_host != orig_host {
+                            format!("有效（已切换 {final_host}）")
+                        } else {
+                            "链接有效".to_owned()
+                        };
+                        (final_url, label)
                     };
                     return SoftwareLinkProbeOutcome {
                         health: SoftwareLinkHealth::Valid,
-                        effective_url: final_url,
+                        effective_url,
                         detail,
                     };
                 }
+                SharePageVerdict::AntiBotChallenge => {
+                    saw_warning.get_or_insert(final_url);
+                }
+                SharePageVerdict::UnrecognizedPage => {}
             }
+        }
+
+        if let Some(url) = saw_warning {
+            return SoftwareLinkProbeOutcome {
+                health: SoftwareLinkHealth::Warning,
+                effective_url: url,
+                detail: "源站需浏览器验证，点击可直接打开".to_owned(),
+            };
         }
 
         return SoftwareLinkProbeOutcome {
@@ -304,9 +382,9 @@ pub fn probe_software_link(
     }
 
     let Ok(client) = Client::builder()
-        .redirect(Policy::limited(5))
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(8))
+        .redirect(Policy::limited(6))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
         .user_agent(BROWSER_USER_AGENT)
         .build()
     else {
@@ -317,33 +395,52 @@ pub fn probe_software_link(
         };
     };
 
-    match client
-        .get(trimmed)
-        .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
-        .header(RANGE, "bytes=0-16383")
-        .send()
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            let final_url = resp.url().to_string();
-            if status.is_success() {
-                let is_html = resp
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-                if is_html {
-                    let mut buf = Vec::with_capacity(16 * 1024);
-                    if resp.take(16 * 1024).read_to_end(&mut buf).is_ok() {
-                        let snippet = String::from_utf8_lossy(&buf);
-                        for dead in [
-                            "分享的文件已经被取消",
-                            "该分享已失效",
-                            "此链接分享内容可能因为涉及侵权",
-                            "啊哦，你来晚了",
-                            "页面不存在",
-                        ] {
-                            if snippet.contains(dead) {
+    let use_range = should_send_range_probe(trimmed);
+    let mut last_result = SoftwareLinkProbeOutcome {
+        health: SoftwareLinkHealth::Invalid,
+        effective_url: trimmed.to_owned(),
+        detail: "连接超时或无法访问".to_owned(),
+    };
+
+    for _attempt in 0..2 {
+        let mut req = client
+            .get(trimmed)
+            .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8");
+        if use_range {
+            req = req.header(RANGE, "bytes=0-16383");
+        }
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status();
+                let final_url = resp.url().to_string();
+                if status.is_success() {
+                    let is_html = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+                    if is_html {
+                        if let Ok(snippet) = read_response_text_bounded(resp, 32 * 1024) {
+                            if is_lanzou_url(&final_url) {
+                                match classify_lanzou_share_html(&snippet) {
+                                    SharePageVerdict::DeadShare(reason) => {
+                                        return SoftwareLinkProbeOutcome {
+                                            health: SoftwareLinkHealth::Invalid,
+                                            effective_url: final_url,
+                                            detail: format!("分享已失效（{reason}）"),
+                                        };
+                                    }
+                                    SharePageVerdict::AntiBotChallenge => {
+                                        return SoftwareLinkProbeOutcome {
+                                            health: SoftwareLinkHealth::Warning,
+                                            effective_url: final_url,
+                                            detail: "源站需浏览器验证，点击可直接打开".to_owned(),
+                                        };
+                                    }
+                                    SharePageVerdict::ValidShare
+                                    | SharePageVerdict::UnrecognizedPage => {}
+                                }
+                            } else if let Some(dead) = contains_dead_share_phrase(&snippet) {
                                 return SoftwareLinkProbeOutcome {
                                     health: SoftwareLinkHealth::Invalid,
                                     effective_url: final_url,
@@ -352,32 +449,36 @@ pub fn probe_software_link(
                             }
                         }
                     }
-                }
-                SoftwareLinkProbeOutcome {
-                    health: SoftwareLinkHealth::Valid,
-                    effective_url: final_url,
-                    detail: "链接有效".to_owned(),
-                }
-            } else if matches!(status.as_u16(), 401 | 403 | 405 | 429 | 503) {
-                SoftwareLinkProbeOutcome {
-                    health: SoftwareLinkHealth::Warning,
-                    effective_url: final_url,
-                    detail: "源站限制探针，点击可浏览器打开".to_owned(),
-                }
-            } else {
-                SoftwareLinkProbeOutcome {
-                    health: SoftwareLinkHealth::Invalid,
-                    effective_url: final_url,
-                    detail: format!("链接返回 HTTP {}", status.as_u16()),
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Valid,
+                        effective_url: trimmed.to_owned(),
+                        detail: "链接有效".to_owned(),
+                    };
+                } else if matches!(status.as_u16(), 401 | 403 | 405 | 429 | 503) {
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Warning,
+                        effective_url: trimmed.to_owned(),
+                        detail: "源站限制探针，点击可浏览器打开".to_owned(),
+                    };
+                } else {
+                    return SoftwareLinkProbeOutcome {
+                        health: SoftwareLinkHealth::Invalid,
+                        effective_url: final_url,
+                        detail: format!("链接异常 (HTTP {})", status.as_u16()),
+                    };
                 }
             }
+            Err(_) => {
+                last_result = SoftwareLinkProbeOutcome {
+                    health: SoftwareLinkHealth::Invalid,
+                    effective_url: trimmed.to_owned(),
+                    detail: "连接超时或无法访问".to_owned(),
+                };
+            }
         }
-        Err(_) => SoftwareLinkProbeOutcome {
-            health: SoftwareLinkHealth::Invalid,
-            effective_url: trimmed.to_owned(),
-            detail: "连接超时或无法访问".to_owned(),
-        },
     }
+
+    last_result
 }
 
 /// 解析蓝奏云单文件分享链接为真实下载直链与真实文件名。
@@ -696,5 +797,27 @@ mod tests {
 
         let file_scheme = probe_software_link("file:///C:/Windows/System32/calc.exe", "", &[]);
         assert_eq!(file_scheme.health, SoftwareLinkHealth::Invalid);
+    }
+
+    #[test]
+    fn decodes_gzipped_lanzou_folder_html_and_classifies_as_valid() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let html = "<html><script>var arg1='D28426D5E3BE965C';</script></html>";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(html.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+
+        let decoded = decode_response_body_bytes(&gz, true, 64 * 1024);
+        assert_eq!(
+            classify_lanzou_share_html(&decoded),
+            SharePageVerdict::ValidShare
+        );
+        assert!(!should_send_range_probe(
+            "https://www.microsoft.com/zh-cn/download/details.aspx?id=35"
+        ));
+        assert!(should_send_range_probe("https://down.pixpin.cn/PixPin.zip"));
     }
 }

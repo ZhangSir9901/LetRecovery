@@ -5,7 +5,7 @@
 //! never creates directories, starts aria2, opens files, or performs network
 //! requests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -238,7 +238,18 @@ impl NativeDownloadController {
         self.custom_systems = custom_systems;
         self.custom_software_categories = categories;
         self.include_official_software = false;
-        self.software_link_outcomes.clear();
+        let active_ids: BTreeSet<String> = self
+            .custom_systems
+            .iter()
+            .map(|sys| sys.id.clone())
+            .chain(
+                self.custom_software_categories
+                    .iter()
+                    .flat_map(|cat| cat.items.iter().map(|item| item.id.clone())),
+            )
+            .collect();
+        self.software_link_outcomes
+            .retain(|id, _| active_ids.contains(id));
         self.rebuild_combined_software_categories();
         self.clamp_selections();
     }
@@ -253,6 +264,13 @@ impl NativeDownloadController {
 
     pub fn all_software_probe_targets(&self) -> Vec<(String, String, String)> {
         let mut out = Vec::new();
+        for sys in &self.custom_systems {
+            out.push((
+                sys.id.clone(),
+                sys.download_url.clone(),
+                sys.extraction_code.trim().to_owned(),
+            ));
+        }
         for cat in &self.software_categories {
             for item in &cat.items {
                 let code = item
@@ -267,40 +285,72 @@ impl NativeDownloadController {
     }
 
     pub fn active_software_health_states(&self) -> Vec<SoftwareLinkHealth> {
-        self.active_software()
-            .iter()
-            .map(|item| {
-                self.software_link_outcomes
-                    .get(&item.id)
-                    .map(|outcome| outcome.health)
-                    .unwrap_or(SoftwareLinkHealth::Checking)
-            })
-            .collect()
+        match self.category {
+            ResourceCategory::CustomSystemImage => self
+                .custom_systems
+                .iter()
+                .map(|sys| {
+                    self.software_link_outcomes
+                        .get(&sys.id)
+                        .map(|outcome| outcome.health)
+                        .unwrap_or(SoftwareLinkHealth::Checking)
+                })
+                .collect(),
+            ResourceCategory::Software => self
+                .active_software()
+                .iter()
+                .map(|item| {
+                    self.software_link_outcomes
+                        .get(&item.id)
+                        .map(|outcome| outcome.health)
+                        .unwrap_or(SoftwareLinkHealth::Checking)
+                })
+                .collect(),
+            ResourceCategory::SystemImage => Vec::new(),
+        }
     }
 
     pub fn selected_software_link(&self) -> Option<SelectedSoftwareLink> {
-        if self.category != ResourceCategory::Software {
-            return None;
+        match self.category {
+            ResourceCategory::CustomSystemImage => {
+                let idx = self.selected_custom_system?;
+                let sys = self.custom_systems.get(idx)?;
+                let effective_url = self
+                    .software_link_outcomes
+                    .get(&sys.id)
+                    .map(|o| o.effective_url.clone())
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| sys.download_url.clone());
+                Some(SelectedSoftwareLink {
+                    id: sys.id.clone(),
+                    name: sys.display_name.clone(),
+                    effective_url,
+                    extraction_code: sys.extraction_code.trim().to_owned(),
+                })
+            }
+            ResourceCategory::Software => {
+                let idx = self.selected_software?;
+                let item = self.active_software().get(idx)?;
+                let effective_url = self
+                    .software_link_outcomes
+                    .get(&item.id)
+                    .map(|o| o.effective_url.clone())
+                    .filter(|u| !u.trim().is_empty())
+                    .unwrap_or_else(|| item.download_url.clone());
+                let extraction_code = item
+                    .custom_spec
+                    .as_ref()
+                    .map(|c| c.extraction_code.trim().to_owned())
+                    .unwrap_or_default();
+                Some(SelectedSoftwareLink {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    effective_url,
+                    extraction_code,
+                })
+            }
+            ResourceCategory::SystemImage => None,
         }
-        let idx = self.selected_software?;
-        let item = self.active_software().get(idx)?;
-        let effective_url = self
-            .software_link_outcomes
-            .get(&item.id)
-            .map(|o| o.effective_url.clone())
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| item.download_url.clone());
-        let extraction_code = item
-            .custom_spec
-            .as_ref()
-            .map(|c| c.extraction_code.trim().to_owned())
-            .unwrap_or_default();
-        Some(SelectedSoftwareLink {
-            id: item.id.clone(),
-            name: item.name.clone(),
-            effective_url,
-            extraction_code,
-        })
     }
 
     /// Replaces user-configured and locally scanned software categories without touching remote systems/PE lists.
@@ -458,18 +508,23 @@ impl NativeDownloadController {
             ResourceCategory::CustomSystemImage => self
                 .custom_systems
                 .iter()
-                .map(|system| ResourceRow {
-                    name: system.display_name.clone(),
-                    resource_type: if system.os_tag.trim().is_empty() {
-                        if system.is_win11() {
-                            "Win11".into()
-                        } else {
-                            "Win10".into()
-                        }
+                .map(|system| {
+                    let extraction_code = system.extraction_code.trim();
+                    let code_label = if extraction_code.is_empty() {
+                        "免密".to_owned()
                     } else {
-                        system.os_tag.clone()
-                    },
-                    size: String::new(),
+                        extraction_code.to_owned()
+                    };
+                    let status_label = self
+                        .software_link_outcomes
+                        .get(&system.id)
+                        .map(|outcome| outcome.detail.clone())
+                        .unwrap_or_else(|| "正在检测链接...".to_owned());
+                    ResourceRow {
+                        name: system.display_name.clone(),
+                        resource_type: code_label,
+                        size: status_label,
+                    }
                 })
                 .collect(),
             ResourceCategory::SystemImage => self
@@ -1123,7 +1178,20 @@ mod tests {
             ResourceCategory::CustomSystemImage,
         ));
         assert_eq!(controller.rows().len(), 1);
+        assert_eq!(controller.rows()[0].resource_type, "6789");
+        assert_eq!(controller.rows()[0].size, "正在检测链接...");
+        assert_eq!(
+            controller.active_software_health_states(),
+            vec![SoftwareLinkHealth::Checking]
+        );
         controller.apply_intent(ControllerIntent::SelectResource(0));
+        let sys_link = controller.selected_software_link().unwrap();
+        assert_eq!(sys_link.name, "Win11 定制版");
+        assert_eq!(sys_link.extraction_code, "6789");
+        assert_eq!(
+            sys_link.effective_url,
+            "https://example.lanzouo.com/iCustomSys1"
+        );
         let plan = controller
             .plan_selected(
                 DownloadAction::InstallAfterDownload,

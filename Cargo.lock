@@ -15,6 +15,7 @@ dependencies = [
  "dirs",
  "encoding_rs",
  "env_logger",
+ "flate2",
  "futures",
  "image",
  "libloading",

@@ -66,8 +66,10 @@ pub struct ParsedShareEntry {
     pub is_lanzou: bool,
 }
 
-/// 蓝奏云内置默认活跃镜像域名列表（按常用可用性排序，遇到屏蔽时依次轮询自愈）。
+/// 蓝奏云内置默认活跃镜像域名列表（按实测连通性与常用可用性排序，遇到屏蔽时依次轮询自愈）。
 pub const DEFAULT_LANZOU_MIRROR_DOMAINS: &[&str] = &[
+    "www.lanzoum.com",
+    "www.lanzouv.com",
     "www.lanzoui.com",
     "www.lanzoux.com",
     "www.lanzouw.com",
@@ -75,7 +77,8 @@ pub const DEFAULT_LANZOU_MIRROR_DOMAINS: &[&str] = &[
     "www.lanzouj.com",
     "www.lanzouq.com",
     "www.lanzoup.com",
-    "www.lanzouv.com",
+    "www.lanzout.com",
+    "www.lanzouu.com",
     "www.lanzoue.com",
     "www.lanzoub.com",
     "www.lanzouy.com",
@@ -104,6 +107,37 @@ pub fn is_lanzou_url(raw_url: &str) -> bool {
     })
 }
 
+/// 识别蓝奏云防封伪装域名短链（例如 `http://wwbba.iqiq2.com/b0rb9mlmd`）。
+pub fn looks_like_lanzou_share_path(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if !host_lower.starts_with("ww") {
+        return false;
+    }
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    if segments.len() != 1 {
+        return false;
+    }
+    let seg = segments[0];
+    let seg_lower = seg.to_ascii_lowercase();
+    (6..=16).contains(&seg.len())
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (seg_lower.starts_with("b0")
+            || seg_lower.starts_with("b1")
+            || seg_lower.starts_with('i'))
+}
+
 /// 规范化管理员填入的单个蓝奏云备用域名（可带 `https://` 或路径）。
 pub fn normalize_mirror_domain_entry(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -127,9 +161,9 @@ pub fn normalize_mirror_domain_entry(raw: &str) -> Option<String> {
     Some(host)
 }
 
-/// 判断 URL 是否为蓝奏云或命中管理员自定义蓝奏云备用域名。
+/// 判断 URL 是否为蓝奏云、蓝奏伪装短链，或命中管理员自定义蓝奏云备用域名。
 pub fn is_lanzou_url_with_custom(raw_url: &str, custom_domains: &[String]) -> bool {
-    if is_lanzou_url(raw_url) {
+    if is_lanzou_url(raw_url) || looks_like_lanzou_share_path(raw_url) {
         return true;
     }
     let Ok(url) = Url::parse(raw_url.trim()) else {
@@ -240,7 +274,18 @@ pub fn candidate_lanzou_urls(
         }
     }
 
+    let is_personalized_sub = orig_sub
+        .as_deref()
+        .is_some_and(|sub| !sub.starts_with("ww"));
+
     for &mirror in DEFAULT_LANZOU_MIRROR_DOMAINS {
+        if is_personalized_sub {
+            if let (Some(sub), Some(root)) = (&orig_sub, mirror.strip_prefix("www.")) {
+                if let Some(rewritten) = rewrite_lanzou_host(trimmed, &format!("{sub}.{root}")) {
+                    push_unique(rewritten);
+                }
+            }
+        }
         if let Some(rewritten) = rewrite_lanzou_host(trimmed, mirror) {
             push_unique(rewritten);
         }
@@ -255,9 +300,16 @@ pub enum SharePageVerdict {
     ValidShare,
     AntiBotChallenge,
     DeadShare(String),
+    UnrecognizedPage,
 }
 
-/// 根据蓝奏云页面返回的 HTML 区分“有效分享”“人机风控”与“文件取消/失效”。
+fn is_lanzou_waf_cookie_gate(lower_html: &str) -> bool {
+    lower_html.contains("acw_sc__v2")
+        || lower_html.contains("var arg1='")
+        || lower_html.contains("var arg1=\"")
+}
+
+/// 根据蓝奏云页面返回的 HTML 区分“有效分享”“人机风控”“文件取消/失效”与“未识别页面”。
 pub fn classify_lanzou_share_html(html: &str) -> SharePageVerdict {
     for dead_phrase in [
         "文件取消分享了",
@@ -267,13 +319,15 @@ pub fn classify_lanzou_share_html(html: &str) -> SharePageVerdict {
         "外链不存在",
         "链接错误",
         "来晚啦",
+        "分享的文件已经被取消",
+        "该分享已失效",
     ] {
         if html.contains(dead_phrase) {
             return SharePageVerdict::DeadShare(dead_phrase.to_owned());
         }
     }
 
-    if detect_antibot_challenge(html) {
+    if html.contains("请输入验证码") || html.contains("滑动验证") {
         return SharePageVerdict::AntiBotChallenge;
     }
 
@@ -285,10 +339,13 @@ pub fn classify_lanzou_share_html(html: &str) -> SharePageVerdict {
         || html.contains("输入密码")
         || lower.contains("class=\"dname\"")
         || html.contains("蓝奏")
+        || lower.contains("bakstotre.com")
+        || lower.contains("woozooo.com")
+        || is_lanzou_waf_cookie_gate(&lower)
     {
         SharePageVerdict::ValidShare
     } else {
-        SharePageVerdict::DeadShare("未识别到有效分享页面".to_owned())
+        SharePageVerdict::UnrecognizedPage
     }
 }
 
@@ -520,13 +577,13 @@ pub fn strip_js_and_html_comments(input: &str) -> String {
     out
 }
 
-/// 检测页面是否被阿里云盾/WAF 人机验证拦截（不包含正常分享标签却出现 `acw_sc__v2` / `arg1=`）。
+/// 检测页面是否被阿里云盾/WAF 阻断（未包含正常下载 ajax 参数却出现 `acw_sc__v2` / `arg1=` / 验证码）。
 pub fn detect_antibot_challenge(html: &str) -> bool {
     let lower = html.to_ascii_lowercase();
-    let has_waf = lower.contains("acw_sc__v2")
+    let has_waf = is_lanzou_waf_cookie_gate(&lower)
         || (lower.contains("var arg1=") && lower.contains("settimeout"))
-        || lower.contains("请输入验证码")
-        || lower.contains("安全验证");
+        || html.contains("请输入验证码")
+        || html.contains("安全验证");
     let has_normal_markers = lower.contains("ajaxm.php")
         || lower.contains("filemoreajax.php")
         || lower.contains("<iframe");
@@ -1069,8 +1126,13 @@ mod tests {
             extract_ajaxm_request(waf_html, ""),
             Err(LanzouParseError::AntiBotChallenge)
         ));
+        // 在前台链接探活语境下，返回 200 且含 var arg1 / acw_sc__v2 的蓝奏节点代表文件夹/分享存活，浏览器可正常打开。
         assert_eq!(
             classify_lanzou_share_html(waf_html),
+            SharePageVerdict::ValidShare
+        );
+        assert_eq!(
+            classify_lanzou_share_html("<div>请输入验证码后继续访问</div>"),
             SharePageVerdict::AntiBotChallenge
         );
     }
@@ -1093,6 +1155,14 @@ mod tests {
             "https://www.ilanzou.com/iTest",
             &[]
         ));
+        assert!(is_lanzou_url_with_custom(
+            "http://wwbba.iqiq2.com/b0rb9mlmd",
+            &[]
+        ));
+        assert!(!is_lanzou_url_with_custom(
+            "https://www.microsoft.com/zh-cn/download/details.aspx?id=35",
+            &[]
+        ));
 
         let list = candidate_lanzou_urls(
             "https://wwp.lanzous.com/iTest01",
@@ -1104,7 +1174,12 @@ mod tests {
         assert!(list.iter().any(|u| u == "https://wwp.lanzou99.com/iTest01"));
         assert!(list.iter().any(|u| u == "https://www.lanzou99.com/iTest01"));
         assert!(list.iter().any(|u| u == "https://pan.mybox.cn/iTest01"));
-        assert!(list.iter().any(|u| u == "https://www.lanzoui.com/iTest01"));
+        assert!(list.iter().any(|u| u == "https://www.lanzoum.com/iTest01"));
+
+        let personalized =
+            candidate_lanzou_urls("https://423down.lanzouo.com/b0f2ql3be", &[], None);
+        assert_eq!(personalized[0], "https://423down.lanzouo.com/b0f2ql3be");
+        assert_eq!(personalized[1], "https://423down.lanzoum.com/b0f2ql3be");
     }
 
     #[test]
@@ -1116,6 +1191,16 @@ mod tests {
         assert_eq!(
             classify_lanzou_share_html("<div id=\"passwddiv\">输入密码下载</div>"),
             SharePageVerdict::ValidShare
+        );
+        assert_eq!(
+            classify_lanzou_share_html(
+                "<html><script>var arg1='D28426D5E3BE965C';</script></html>"
+            ),
+            SharePageVerdict::ValidShare
+        );
+        assert_eq!(
+            classify_lanzou_share_html("<html><body>ISP Parking Page</body></html>"),
+            SharePageVerdict::UnrecognizedPage
         );
     }
 }

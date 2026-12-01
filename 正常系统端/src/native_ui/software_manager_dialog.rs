@@ -31,8 +31,8 @@ use super::layout::LayoutMetrics;
 use super::theme::{apply_control_theme, apply_list_view_theme, NativeControlKind, Palette};
 use super::GetDpiForWindow;
 use crate::core::local_software_catalog::{
-    ensure_executable_custom_apps_dirs, update_master_catalog_password, CustomMasterCatalog,
-    CustomSystemImageEntry, ManagedSoftwareCategory, UserSoftwareEntry,
+    ensure_executable_custom_apps_dirs, save_master_catalog_at, update_master_catalog_password,
+    CustomMasterCatalog, CustomSystemImageEntry, ManagedSoftwareCategory, UserSoftwareEntry,
 };
 use crate::download::lanzou::{probe_software_link, SoftwareLinkHealth};
 
@@ -114,6 +114,9 @@ const ID_SET_NEW_PWD_EDIT: u16 = 65_177;
 const ID_SET_CONFIRM_PWD_EDIT: u16 = 65_178;
 const ID_SET_CHANGE_PWD_BTN: u16 = 65_179;
 const ID_SET_LANZOU_DOMAINS_EDIT: u16 = 65_180;
+const ID_SET_EXPORT_CATALOG: u16 = 65_185;
+const ID_SET_IMPORT_CATALOG: u16 = 65_186;
+const ID_SET_OPEN_CATALOG_DIR: u16 = 65_187;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminAuthIntent {
@@ -377,6 +380,9 @@ pub struct NativeSoftwareManagerDialog {
     loc_edit: HWND,
     btn_loc_browse: HWND,
     btn_open_local_dir: HWND,
+    btn_export_catalog: HWND,
+    btn_import_catalog: HWND,
+    btn_open_catalog_dir: HWND,
 
     lbl_pwd_title: HWND,
     lbl_old_pwd: HWND,
@@ -390,7 +396,7 @@ pub struct NativeSoftwareManagerDialog {
 
 impl NativeSoftwareManagerDialog {
     pub fn owns_command(command_id: u16) -> bool {
-        (ID_MGR_TAB_SW..=ID_SET_LANZOU_DOMAINS_EDIT).contains(&command_id)
+        (ID_MGR_TAB_SW..=ID_SET_OPEN_CATALOG_DIR).contains(&command_id)
     }
 
     pub fn owns_list(&self, control: HWND) -> bool {
@@ -616,16 +622,16 @@ impl NativeSoftwareManagerDialog {
         let sys_name_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_NAME_EDIT)?;
         let lbl_sys_tag = child(p, w!("STATIC"), &crate::tr!("系统标签:"), 0, 65_212)?;
         let sys_tag_edit = child(p, w!("EDIT"), "Win11", edit_style, ID_SYS_TAG_EDIT)?;
-        let lbl_sys_url = child(p, w!("STATIC"), &crate::tr!("镜像链接:"), 0, 65_213)?;
+        let lbl_sys_url = child(p, w!("STATIC"), &crate::tr!("网页/分享链接:"), 0, 65_213)?;
         let sys_url_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_URL_EDIT)?;
         let btn_sys_test_link = child(
             p,
             w!("BUTTON"),
-            &crate::tr!("测试解析"),
+            &crate::tr!("检测链接"),
             btn_style,
             ID_SYS_TEST_LINK,
         )?;
-        let lbl_sys_code = child(p, w!("STATIC"), &crate::tr!("蓝奏提取码:"), 0, 65_214)?;
+        let lbl_sys_code = child(p, w!("STATIC"), &crate::tr!("提取码(选填):"), 0, 65_214)?;
         let sys_code_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_CODE_EDIT)?;
         let lbl_sys_filename = child(p, w!("STATIC"), &crate::tr!("保存文件名:"), 0, 65_215)?;
         let sys_filename_edit = child(p, w!("EDIT"), "", edit_style, ID_SYS_FILENAME_EDIT)?;
@@ -699,6 +705,27 @@ impl NativeSoftwareManagerDialog {
             &crate::tr!("打开 custom_apps 目录"),
             btn_style,
             ID_SET_OPEN_LOCAL_DIR,
+        )?;
+        let btn_open_catalog_dir = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("定位配置文件"),
+            btn_style,
+            ID_SET_OPEN_CATALOG_DIR,
+        )?;
+        let btn_export_catalog = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("导出配置备份..."),
+            btn_style,
+            ID_SET_EXPORT_CATALOG,
+        )?;
+        let btn_import_catalog = child(
+            p,
+            w!("BUTTON"),
+            &crate::tr!("导入配置备份..."),
+            btn_style,
+            ID_SET_IMPORT_CATALOG,
         )?;
 
         let lbl_pwd_title = child(
@@ -821,6 +848,9 @@ impl NativeSoftwareManagerDialog {
             loc_edit,
             btn_loc_browse,
             btn_open_local_dir,
+            btn_export_catalog,
+            btn_import_catalog,
+            btn_open_catalog_dir,
             lbl_pwd_title,
             lbl_old_pwd,
             old_pwd_edit,
@@ -1349,6 +1379,77 @@ impl NativeSoftwareManagerDialog {
                     );
                 }
             }
+            ID_SET_OPEN_CATALOG_DIR => {
+                let bin_dir = crate::utils::path::get_bin_dir();
+                let target = wide(&bin_dir);
+                let _ = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(target.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+            ID_SET_EXPORT_CATALOG => {
+                self.sync_custom_domains_from_edit();
+                self.sync_location_enablement();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("custom_catalog.dat")
+                    .add_filter(crate::tr!("加密配置库"), &["dat"])
+                    .save_file()
+                {
+                    match save_master_catalog_at(&path, &self.catalog) {
+                        Ok(()) => self.set_status_hint(&crate::tr!(
+                            "已导出加密配置备份至：{}",
+                            path.to_string_lossy()
+                        )),
+                        Err(err) => self.set_status_hint(&crate::tr!("导出配置备份失败：{}", err)),
+                    }
+                }
+                self.shell.show_modeless();
+            }
+            ID_SET_IMPORT_CATALOG => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(crate::tr!("加密配置库"), &["dat"])
+                    .pick_file()
+                {
+                    let loaded_res = std::fs::read(&path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|bytes| lr_core::admin_vault::decrypt_catalog_payload(&bytes))
+                        .and_then(|plain| {
+                            Ok(serde_json::from_slice::<CustomMasterCatalog>(&plain)?)
+                        });
+                    match loaded_res {
+                        Ok(mut imported) => {
+                            imported.normalize();
+                            self.catalog = imported;
+                            self.selected_cat = 0;
+                            self.selected_sw = None;
+                            self.selected_sys = None;
+                            set_window_text(
+                                self.domains_edit,
+                                &self.catalog.custom_lanzou_domains.join("\r\n"),
+                            );
+                            self.init_location_controls();
+                            self.refresh_cat_list();
+                            self.refresh_sw_list();
+                            self.refresh_sys_list();
+                            self.sync_sw_editor_from_selection();
+                            self.sync_sys_editor_from_selection();
+                            self.set_status_hint(&crate::tr!(
+                                "已加载配置备份（含 {} 个镜像、{} 个分类），请点击右下角“保存全部配置”落盘生效。",
+                                self.catalog.custom_systems.len(),
+                                self.catalog.software_categories.len()
+                            ));
+                        }
+                        Err(err) => {
+                            self.set_status_hint(&crate::tr!("读取加密配置备份失败：{}", err));
+                        }
+                    }
+                }
+                self.shell.show_modeless();
+            }
             ID_SET_CHANGE_PWD_BTN => {
                 let old = read_window_text(self.old_pwd_edit);
                 let new_pwd = read_window_text(self.new_pwd_edit);
@@ -1433,80 +1534,42 @@ impl NativeSoftwareManagerDialog {
             set_window_text(url_edit, &parsed_url);
         }
 
-        if target == AsyncTarget::SoftwareLink {
-            self.set_status_hint(&crate::tr!("正在检测链接连通性与蓝奏可用域名..."));
-            let custom_domains = self.catalog.custom_lanzou_domains.clone();
-            let (tx, rx) = mpsc::channel();
-            self.async_rx = Some(rx);
-            std::thread::spawn(move || {
-                let outcome = probe_software_link(&parsed_url, &parsed_code, &custom_domains);
-                let mut resolved_name = None;
-                if outcome.health == SoftwareLinkHealth::Valid
-                    && is_lanzou_url(&outcome.effective_url)
-                    && !is_lanzou_folder_url(&outcome.effective_url)
-                {
-                    if let Ok(info) = crate::download::lanzou::resolve_lanzou_share(
-                        &outcome.effective_url,
-                        &parsed_code,
-                    ) {
-                        resolved_name = Some(info.filename);
-                    }
-                }
-                let ok = outcome.health != SoftwareLinkHealth::Invalid;
-                let message = match outcome.health {
-                    SoftwareLinkHealth::Valid => {
-                        format!("检测有效：{} -> {}", outcome.detail, outcome.effective_url)
-                    }
-                    SoftwareLinkHealth::Warning => {
-                        format!("{}（点击打开可用浏览器访问）", outcome.detail)
-                    }
-                    SoftwareLinkHealth::Invalid | SoftwareLinkHealth::Checking => outcome.detail,
-                };
-                let _ = tx.send(SwmAsyncResult::TestLink {
-                    target,
-                    ok,
-                    message,
-                    resolved_name,
-                    effective_url: (outcome.health == SoftwareLinkHealth::Valid)
-                        .then_some(outcome.effective_url),
-                });
-            });
-            return;
-        }
-
-        if !is_lanzou_url(&parsed_url) {
-            match validate_download_url(&parsed_url, true) {
-                Ok(_) => self.set_status_hint(&crate::tr!("直链格式有效，可用于多线程下载。")),
-                Err(err) => self.set_status_hint(&crate::tr!("链接格式无效：{}", err)),
-            }
-            return;
-        }
-        self.set_status_hint(&crate::tr!("正在解析蓝奏云分享链接..."));
+        self.set_status_hint(&crate::tr!("正在检测链接连通性与蓝奏可用域名..."));
+        let custom_domains = self.catalog.custom_lanzou_domains.clone();
         let (tx, rx) = mpsc::channel();
         self.async_rx = Some(rx);
         std::thread::spawn(move || {
-            let msg = match crate::download::lanzou::resolve_lanzou_share(&parsed_url, &parsed_code)
+            let outcome = probe_software_link(&parsed_url, &parsed_code, &custom_domains);
+            let mut resolved_name = None;
+            if outcome.health == SoftwareLinkHealth::Valid
+                && is_lanzou_url(&outcome.effective_url)
+                && !is_lanzou_folder_url(&outcome.effective_url)
             {
-                Ok(info) => SwmAsyncResult::TestLink {
-                    target,
-                    ok: true,
-                    message: format!(
-                        "解析成功：{} ({})",
-                        info.filename,
-                        info.file_size.as_deref().unwrap_or("未知大小")
-                    ),
-                    resolved_name: Some(info.filename),
-                    effective_url: None,
-                },
-                Err(error) => SwmAsyncResult::TestLink {
-                    target,
-                    ok: false,
-                    message: format!("蓝奏解析失败：{error}"),
-                    resolved_name: None,
-                    effective_url: None,
-                },
+                if let Ok(info) = crate::download::lanzou::resolve_lanzou_share(
+                    &outcome.effective_url,
+                    &parsed_code,
+                ) {
+                    resolved_name = Some(info.filename);
+                }
+            }
+            let ok = outcome.health != SoftwareLinkHealth::Invalid;
+            let message = match outcome.health {
+                SoftwareLinkHealth::Valid => {
+                    format!("检测有效：{} -> {}", outcome.detail, outcome.effective_url)
+                }
+                SoftwareLinkHealth::Warning => {
+                    format!("{}（点击打开可用浏览器访问）", outcome.detail)
+                }
+                SoftwareLinkHealth::Invalid | SoftwareLinkHealth::Checking => outcome.detail,
             };
-            let _ = tx.send(msg);
+            let _ = tx.send(SwmAsyncResult::TestLink {
+                target,
+                ok,
+                message,
+                resolved_name,
+                effective_url: (outcome.health == SoftwareLinkHealth::Valid)
+                    .then_some(outcome.effective_url),
+            });
         });
     }
 
@@ -1775,14 +1838,14 @@ impl NativeSoftwareManagerDialog {
                             }
                         }
                     }
-                    if target == AsyncTarget::SoftwareLink {
-                        if let Some(new_url) = effective_url {
-                            let cur = read_window_text(self.sw_url_edit);
-                            if !cur.trim().eq_ignore_ascii_case(new_url.trim())
-                                && is_lanzou_url(&cur)
-                            {
-                                set_window_text(self.sw_url_edit, &new_url);
-                            }
+                    if let Some(new_url) = effective_url {
+                        let url_edit = match target {
+                            AsyncTarget::SoftwareLink => self.sw_url_edit,
+                            AsyncTarget::SystemLink => self.sys_url_edit,
+                        };
+                        let cur = read_window_text(url_edit);
+                        if !cur.trim().eq_ignore_ascii_case(new_url.trim()) && is_lanzou_url(&cur) {
+                            set_window_text(url_edit, &new_url);
                         }
                     }
                 }
@@ -1908,13 +1971,18 @@ impl NativeSoftwareManagerDialog {
             self.btn_sys_test_link,
             self.lbl_sys_code,
             self.sys_code_edit,
+            self.btn_sys_save_item,
+        ] {
+            let _ = ShowWindow(hwnd, if is_sys { SW_SHOW } else { SW_HIDE });
+        }
+        // 自定义系统统一采用网页/分享链接直达模式，隐藏文件名与 SHA-256 字段。
+        for hwnd in [
             self.lbl_sys_filename,
             self.sys_filename_edit,
             self.lbl_sys_sha256,
             self.sys_sha256_edit,
-            self.btn_sys_save_item,
         ] {
-            let _ = ShowWindow(hwnd, if is_sys { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
 
         for hwnd in [
@@ -1927,6 +1995,9 @@ impl NativeSoftwareManagerDialog {
             self.loc_edit,
             self.btn_loc_browse,
             self.btn_open_local_dir,
+            self.btn_open_catalog_dir,
+            self.btn_export_catalog,
+            self.btn_import_catalog,
             self.lbl_pwd_title,
             self.lbl_old_pwd,
             self.old_pwd_edit,
@@ -2326,30 +2397,8 @@ impl NativeSoftwareManagerDialog {
                     field_h,
                     true,
                 );
-                let _ = MoveWindow(self.sys_code_edit, val_x, y, scale(120, dpi), field_h, true);
-                y += row_step;
-
-                let _ = MoveWindow(
-                    self.lbl_sys_filename,
-                    right_x,
-                    y + scale(3, dpi),
-                    lbl_w,
-                    field_h,
-                    true,
-                );
-                let _ = MoveWindow(self.sys_filename_edit, val_x, y, val_w, field_h, true);
-                y += row_step;
-
-                let _ = MoveWindow(
-                    self.lbl_sys_sha256,
-                    right_x,
-                    y + scale(3, dpi),
-                    lbl_w,
-                    field_h,
-                    true,
-                );
-                let _ = MoveWindow(self.sys_sha256_edit, val_x, y, val_w, field_h, true);
-                y += row_step + scale(6, dpi);
+                let _ = MoveWindow(self.sys_code_edit, val_x, y, scale(140, dpi), field_h, true);
+                y += row_step + scale(8, dpi);
 
                 let _ = MoveWindow(
                     self.btn_sys_save_item,
@@ -2422,14 +2471,17 @@ impl NativeSoftwareManagerDialog {
                     true,
                 );
                 y += field_h + scale(10, dpi);
-                let _ = MoveWindow(
-                    self.btn_open_local_dir,
-                    scale(12, dpi),
-                    y,
-                    scale(200, dpi),
-                    btn_h,
-                    true,
-                );
+                let b_open_w = scale(180, dpi);
+                let b_loc_w = scale(120, dpi);
+                let b_io_w = scale(136, dpi);
+                let mut bx = scale(12, dpi);
+                let _ = MoveWindow(self.btn_open_local_dir, bx, y, b_open_w, btn_h, true);
+                bx += b_open_w + gap;
+                let _ = MoveWindow(self.btn_open_catalog_dir, bx, y, b_loc_w, btn_h, true);
+                bx += b_loc_w + gap;
+                let _ = MoveWindow(self.btn_export_catalog, bx, y, b_io_w, btn_h, true);
+                bx += b_io_w + gap;
+                let _ = MoveWindow(self.btn_import_catalog, bx, y, b_io_w, btn_h, true);
 
                 // 管理员密码修改
                 y += btn_h + scale(18, dpi);
@@ -2562,6 +2614,9 @@ impl NativeSoftwareManagerDialog {
             self.loc_custom,
             self.btn_loc_browse,
             self.btn_open_local_dir,
+            self.btn_open_catalog_dir,
+            self.btn_export_catalog,
+            self.btn_import_catalog,
             self.btn_change_pwd,
         ] {
             apply_control_theme(control, palette, NativeControlKind::General);

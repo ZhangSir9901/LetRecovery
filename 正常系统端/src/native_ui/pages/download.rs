@@ -156,6 +156,10 @@ struct DownloadVerticalLayout {
     actions_y: i32,
 }
 
+pub const fn is_web_link_tab(tab: DownloadTab) -> bool {
+    matches!(tab, DownloadTab::CustomSystemImage | DownloadTab::Software)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DownloadColumnWidths {
     name: i32,
@@ -165,12 +169,10 @@ struct DownloadColumnWidths {
 
 fn download_column_widths(tab: DownloadTab, list_width: i32, dpi: u32) -> DownloadColumnWidths {
     let s = |value: i32| value * dpi.max(1) as i32 / 96;
-    // Leave room for the vertical scrollbar and the list border.  The trailing
-    // column is deliberately compact: catalogue names benefit most from the
-    // available width, especially after translation or at low resolutions.
-    let usable_width = (list_width - s(20)).max(0);
+    // Leave room for the vertical scrollbar and the list border so no horizontal scrollbar appears.
+    let usable_width = (list_width - s(24)).max(0);
     match tab {
-        DownloadTab::CustomSystemImage | DownloadTab::OfficialSystemImage => {
+        DownloadTab::OfficialSystemImage => {
             let desired_trailing_width = s(112);
             let trailing_width = desired_trailing_width.min(usable_width * 2 / 5);
             let name_width = (usable_width - trailing_width).max(0);
@@ -180,9 +182,9 @@ fn download_column_widths(tab: DownloadTab, list_width: i32, dpi: u32) -> Downlo
                 size: 0,
             }
         }
-        DownloadTab::Software => {
-            let code_width = s(96).min(usable_width / 4);
-            let status_width = s(210).min(usable_width * 2 / 5);
+        DownloadTab::CustomSystemImage | DownloadTab::Software => {
+            let code_width = s(88).min(usable_width / 4);
+            let status_width = s(200).min(usable_width * 2 / 5);
             let name_width = (usable_width - code_width - status_width).max(0);
             DownloadColumnWidths {
                 name: name_width,
@@ -391,18 +393,19 @@ impl DownloadPage {
     pub fn select_tab(&mut self, tab: DownloadTab) {
         self.selected_tab = tab;
         let is_software = tab == DownloadTab::Software;
+        let is_link_mode = is_web_link_tab(tab);
         unsafe {
             let _ = ShowWindow(
                 self.software_categories,
                 if is_software { SW_SHOW } else { SW_HIDE },
             );
-            let save_vis = if is_software { SW_HIDE } else { SW_SHOW };
+            let save_vis = if is_link_mode { SW_HIDE } else { SW_SHOW };
             let _ = ShowWindow(self.save_path_label, save_vis);
             let _ = ShowWindow(self.save_path, save_vis);
             let _ = ShowWindow(self.browse, save_vis);
             let _ = ShowWindow(self.download, save_vis);
-            if is_software {
-                set_text(self.install, &self.open_link_label.borrow());
+            let _ = ShowWindow(self.install, save_vis);
+            if is_link_mode {
                 set_column_titles(
                     self.resources,
                     &self.code_col_label.borrow(),
@@ -441,8 +444,7 @@ impl DownloadPage {
         set_text(self.browse, labels.browse);
         set_text(self.refresh, labels.refresh);
         set_text(self.download, labels.download);
-        if self.selected_tab == DownloadTab::Software {
-            set_text(self.install, labels.open_link);
+        if is_web_link_tab(self.selected_tab) {
             update_columns(
                 self.resources,
                 labels.name_column,
@@ -565,7 +567,7 @@ impl DownloadPage {
             .height
             .max(s(22))
         };
-        let show_save_path_row = self.selected_tab != DownloadTab::Software;
+        let show_save_path_row = !is_web_link_tab(self.selected_tab);
         let vertical = download_vertical_layout(rect, dpi, status_height, show_save_path_row);
         let _ = MoveWindow(
             self.status,
@@ -701,11 +703,12 @@ impl DownloadPage {
         if visible && self.selected_tab != DownloadTab::Software {
             let _ = ShowWindow(self.software_categories, SW_HIDE);
         }
-        if visible && self.selected_tab == DownloadTab::Software {
+        if visible && is_web_link_tab(self.selected_tab) {
             let _ = ShowWindow(self.save_path_label, SW_HIDE);
             let _ = ShowWindow(self.save_path, SW_HIDE);
             let _ = ShowWindow(self.browse, SW_HIDE);
             let _ = ShowWindow(self.download, SW_HIDE);
+            let _ = ShowWindow(self.install, SW_HIDE);
         }
     }
 
@@ -763,7 +766,17 @@ impl DownloadPage {
     }
 
     unsafe fn update_column_widths(&self, list_width: i32, dpi: u32) {
-        let widths = download_column_widths(self.selected_tab, list_width, dpi);
+        let mut rect = RECT::default();
+        let effective_width =
+            if GetClientRect(self.resources, &mut rect).is_ok() && rect.right > rect.left {
+                let client_w = (rect.right - rect.left).max(0);
+                let s = |v: i32| v * dpi.max(1) as i32 / 96;
+                // GetClientRect 已扣除垂直滚动条与边框；补回 download_column_widths 预留的 s(24) 后仅留 s(4) 防出现水平滚动条。
+                (client_w + s(20)).max(0)
+            } else {
+                list_width
+            };
+        let widths = download_column_widths(self.selected_tab, effective_width, dpi);
         for (index, width) in [widths.name, widths.resource_type, widths.size]
             .into_iter()
             .enumerate()
@@ -935,20 +948,17 @@ mod tests {
 
     #[test]
     fn catalogue_columns_hide_fields_that_have_no_meaning_for_the_active_tab() {
-        for tab in [
-            DownloadTab::CustomSystemImage,
-            DownloadTab::OfficialSystemImage,
-        ] {
-            let system = download_column_widths(tab, 960, 96);
-            assert!(system.name > system.resource_type);
-            assert!(system.resource_type > 0);
-            assert_eq!(system.size, 0);
-        }
+        let official = download_column_widths(DownloadTab::OfficialSystemImage, 960, 96);
+        assert!(official.name > official.resource_type);
+        assert!(official.resource_type > 0);
+        assert_eq!(official.size, 0);
 
-        let widths = download_column_widths(DownloadTab::Software, 960, 96);
-        assert!(widths.name > widths.resource_type);
-        assert!(widths.resource_type > 0);
-        assert!(widths.size > 0);
+        for tab in [DownloadTab::CustomSystemImage, DownloadTab::Software] {
+            let widths = download_column_widths(tab, 960, 96);
+            assert!(widths.name > widths.resource_type);
+            assert!(widths.resource_type > 0);
+            assert!(widths.size > 0);
+        }
     }
 
     #[test]

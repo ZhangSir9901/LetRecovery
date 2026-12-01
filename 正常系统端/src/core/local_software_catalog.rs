@@ -1392,10 +1392,34 @@ fn random_vault_bytes<const N: usize>() -> Result<[u8; N]> {
     }
 }
 
-/// 加载 `<exe_dir>\bin\custom_catalog.dat`；如存在旧版明文 `user_sources.json`，自动迁移并销毁旧明文。
+const BUILTIN_MASTER_CATALOG_BLOB: &[u8] =
+    include_bytes!("../../../assets/release/bin/custom_catalog.dat");
+
+fn load_builtin_master_catalog() -> Option<CustomMasterCatalog> {
+    let plain = lr_core::admin_vault::decrypt_catalog_payload(BUILTIN_MASTER_CATALOG_BLOB).ok()?;
+    let mut catalog = serde_json::from_slice::<CustomMasterCatalog>(&plain).ok()?;
+    catalog.normalize();
+    Some(catalog)
+}
+
+/// 加载 `<exe_dir>\bin\custom_catalog.dat`；如存在旧版明文 `user_sources.json`，自动迁移并销毁旧明文；
+/// 若均不存在，则解包内置的预配置加密目录并自动释放到 `bin\custom_catalog.dat`。
 pub fn load_executable_master_catalog() -> CustomMasterCatalog {
     let vault_path = executable_master_catalog_path();
     let legacy_root = executable_custom_apps_root();
+    let has_legacy = legacy_root
+        .as_deref()
+        .is_some_and(|root| root.join(USER_SOURCES_FILE_NAME).is_file());
+    if vault_path.is_file() || has_legacy {
+        return load_master_catalog_at(&vault_path, legacy_root.as_deref());
+    }
+    if let Some(builtin) = load_builtin_master_catalog() {
+        if let Some(parent) = vault_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&vault_path, BUILTIN_MASTER_CATALOG_BLOB);
+        return builtin;
+    }
     load_master_catalog_at(&vault_path, legacy_root.as_deref())
 }
 
@@ -1875,5 +1899,17 @@ mod tests {
             spec.location_policy.preference,
             InstallDrivePreference::ForceCDrive
         );
+    }
+
+    #[test]
+    fn builtin_master_catalog_blob_decrypts_expected_entries() {
+        let catalog = load_builtin_master_catalog().expect("builtin encrypted catalog valid");
+        assert!(catalog.custom_systems.len() >= 2);
+        let total_software: usize = catalog
+            .software_categories
+            .iter()
+            .map(|c| c.items.len())
+            .sum();
+        assert!(total_software >= 20);
     }
 }
