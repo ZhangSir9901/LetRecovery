@@ -13616,10 +13616,12 @@ impl NativeWindow {
             ));
             return;
         };
-        let installable_volumes = volumes
-            .into_iter()
-            .filter(is_installable_image)
-            .collect::<Vec<_>>();
+        let installable_volumes = crate::core::dism::filter_preferred_edition_volumes(
+            volumes
+                .into_iter()
+                .filter(is_installable_image)
+                .collect::<Vec<_>>(),
+        );
         let select_first_installable = pending.expected_image.is_none();
         let selected_position = select_downloaded_installable_position(
             &installable_volumes,
@@ -15678,7 +15680,9 @@ unsafe extern "system" fn window_proc(
                                 state.effective_image_path =
                                     Some(effective_image_path.to_string_lossy().into_owned());
                                 state.image_volumes =
-                                    volumes.into_iter().filter(is_installable_image).collect();
+                                    crate::core::dism::filter_preferred_edition_volumes(
+                                        volumes.into_iter().filter(is_installable_image).collect(),
+                                    );
                                 state.mounted_iso = mounted_iso;
                             }
                             InspectedImageSource::Ghost { path } => {
@@ -15785,11 +15789,13 @@ unsafe extern "system" fn window_proc(
                 };
                 match message.result {
                     Ok(images) => {
-                        state.image_volumes = images
-                            .into_iter()
-                            .map(dism_image_from_core)
-                            .filter(is_installable_image)
-                            .collect();
+                        state.image_volumes = crate::core::dism::filter_preferred_edition_volumes(
+                            images
+                                .into_iter()
+                                .map(dism_image_from_core)
+                                .filter(is_installable_image)
+                                .collect(),
+                        );
                         let _ = SendMessageW(handles.image_volume, 0x014B, WPARAM(0), LPARAM(0));
                         for volume in &state.image_volumes {
                             let label = wide(&volume.name);

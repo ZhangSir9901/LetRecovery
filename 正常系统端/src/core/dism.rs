@@ -1,3 +1,4 @@
+//! 本文件核心作用：基于 wimlib 与 DISM 的系统镜像枚举、专业/企业/LTSC分卷过滤、释放备份与离线驱动注入。
 //! 镜像操作模块
 //!
 //! 该模块封装了 Windows 系统镜像操作功能：
@@ -95,6 +96,69 @@ pub fn is_installable_image(volume: &ImageInfo) -> bool {
         .any(|keyword| name.contains(keyword));
     }
     true
+}
+
+/// 判断系统镜像分卷名称是否属于用户指定的“专业版 / 企业版 / LTSC”目标版本，
+/// 自动隐藏多合一镜像附带的家庭版、教育版、专业工作站版、服务器版及评估版等冗余条目。
+pub fn is_pro_enterprise_or_ltsc_volume_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    for excluded in [
+        "工作站",
+        "workstation",
+        "教育",
+        "education",
+        "student",
+        "server",
+        "服务器",
+        "家庭",
+        "消费者",
+        "初级",
+        "旗舰",
+        "评估",
+        "home",
+        "starter",
+        "ultimate",
+        "single language",
+        "coreconnected",
+        "cloudedition",
+        "evaluation",
+    ] {
+        if lower.contains(excluded) {
+            return false;
+        }
+    }
+    if lower.ends_with(" se") {
+        return false;
+    }
+    lower.contains("ltsc")
+        || lower.contains("ltsb")
+        || lower.contains("专业版")
+        || lower.contains("企业版")
+        || lower.contains("professional")
+        || lower.contains("enterprise")
+        || lower.contains(" pro ")
+        || lower.ends_with(" pro")
+}
+
+/// 在【系统安装】分卷下拉框中仅保留专业版、企业版和 LTSC 分卷；
+/// 若镜像属于个人备份镜像或所有分卷均未命中常见版本命名，则保留原可安装分卷列表以防空列表。
+pub fn filter_preferred_edition_volumes(installable: Vec<ImageInfo>) -> Vec<ImageInfo> {
+    let filtered: Vec<ImageInfo> = installable
+        .iter()
+        .filter(|volume| {
+            volume.image_type != lr_core::image_meta::WimImageType::FullBackup
+                && is_pro_enterprise_or_ltsc_volume_name(&volume.name)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        installable
+    } else {
+        filtered
+    }
 }
 
 pub struct Dism {
@@ -1032,6 +1096,45 @@ mod tests {
         assert!(!is_installable_image(&image(
             lr_core::image_meta::WimImageType::WindowsPE
         )));
+    }
+
+    #[test]
+    fn filter_preferred_edition_volumes_keeps_only_pro_enterprise_ltsc_with_original_indices() {
+        let make = |index: u32, name: &str| -> ImageInfo {
+            ImageInfo {
+                index,
+                name: name.to_owned(),
+                ..image(lr_core::image_meta::WimImageType::StandardInstall)
+            }
+        };
+        let filtered = super::filter_preferred_edition_volumes(vec![
+            make(1, "Windows 11 教育版"),
+            make(2, "Windows 11 企业版"),
+            make(3, "Windows 11 专业版"),
+            make(4, "Windows 11 专业教育版"),
+            make(5, "Windows 11 专业工作站版"),
+            make(6, "Windows 11 家庭中文版"),
+            make(7, "Windows 10 Enterprise LTSC 2021"),
+            make(8, "Windows Server 2022 Standard"),
+        ]);
+        let kept: Vec<(u32, &str)> = filtered
+            .iter()
+            .map(|v| (v.index, v.name.as_str()))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (2, "Windows 11 企业版"),
+                (3, "Windows 11 专业版"),
+                (7, "Windows 10 Enterprise LTSC 2021"),
+            ]
+        );
+
+        let backup = vec![make(1, "C盘系统备份 2026-12")];
+        assert_eq!(
+            super::filter_preferred_edition_volumes(backup.clone()).len(),
+            1
+        );
     }
 
     #[test]

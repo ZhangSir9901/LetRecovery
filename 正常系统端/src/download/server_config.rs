@@ -1,3 +1,4 @@
+//! 本文件核心作用：从远程服务与微软官方 MCT 目录获取并精筛简体中文（Win7/10/11 专业版/企业版/LTSC）系统镜像与 PE 配置。
 //! 服务器配置模块
 //! 从远程服务器获取 PE 和系统镜像配置
 
@@ -263,28 +264,17 @@ impl RemoteConfig {
             .as_deref()
             .map(crate::download::config::ConfigManager::parse_system_list)
             .unwrap_or_default();
-        let mode = contents.5;
-        let resolved_systems = match mode {
-            SystemImageMode::Microsoft => {
-                crate::download::microsoft_catalog::fetch_current_systems()
-                    .context(tr!("无法获取微软官方系统镜像目录"))?
-            }
-            SystemImageMode::Api => api_systems,
-            SystemImageMode::MicrosoftAndApi => {
-                match crate::download::microsoft_catalog::fetch_current_systems() {
-                    Ok(official) => merge_system_images(official, api_systems),
-                    Err(error) if !api_systems.is_empty() => {
-                        log::warn!(
-                            "微软官方系统镜像目录暂时不可用，模式3继续使用 API 目录: {error:#}"
-                        );
-                        api_systems
-                    }
-                    Err(error) => {
-                        return Err(error).context(tr!("微软官方和 API 系统镜像目录均不可用"))
-                    }
-                }
+        let _mode = contents.5;
+        let official_systems = match crate::download::microsoft_catalog::fetch_current_systems() {
+            Ok(list) => list,
+            Err(error) => {
+                log::warn!(
+                    "微软官方 MCT 商业版目录暂时不可用，继续使用精筛后的 API 目录: {error:#}"
+                );
+                Vec::new()
             }
         };
+        let resolved_systems = curate_official_system_images(official_systems, api_systems);
         if resolved_systems.is_empty() {
             anyhow::bail!("{}", tr!("系统镜像目录为空"));
         }
@@ -458,6 +448,7 @@ fn parse_catalogue_translations(value: Option<&Value>) -> HashMap<String, HashMa
     translations
 }
 
+#[allow(dead_code)]
 fn merge_system_images(official: Vec<OnlineSystem>, api: Vec<OnlineSystem>) -> Vec<OnlineSystem> {
     let mut merged = Vec::with_capacity(official.len() + api.len());
     for system in official.into_iter().chain(api) {
@@ -485,6 +476,438 @@ fn merge_system_images(official: Vec<OnlineSystem>, api: Vec<OnlineSystem>) -> V
         }
     }
     merged
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CuratedOsGen {
+    Win11,
+    Win10,
+    Win7,
+}
+
+impl CuratedOsGen {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Win11 => 3,
+            Self::Win10 => 2,
+            Self::Win7 => 1,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Win11 => "Windows 11",
+            Self::Win10 => "Windows 10",
+            Self::Win7 => "Windows 7",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ReleaseSortKey {
+    major_year: u32,
+    sub_rank: u8,
+}
+
+fn detect_curated_os_gen(system: &OnlineSystem) -> Option<CuratedOsGen> {
+    let name_lower = system.display_name.to_ascii_lowercase();
+    let file_lower = system
+        .filename
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let url_lower = system.download_url.to_ascii_lowercase();
+
+    for forbidden in [
+        "server",
+        "服务器",
+        "windows 8",
+        "win8",
+        "windows 8.1",
+        "win8.1",
+        "vista",
+        "windows xp",
+        "winxp",
+    ] {
+        if name_lower.contains(forbidden) || file_lower.contains(forbidden) {
+            return None;
+        }
+    }
+
+    if system.is_win11 || name_lower.contains("windows 11") || name_lower.contains("win11") {
+        Some(CuratedOsGen::Win11)
+    } else if name_lower.contains("windows 7")
+        || name_lower.contains("win7")
+        || file_lower.contains("windows_7")
+    {
+        Some(CuratedOsGen::Win7)
+    } else if name_lower.contains("windows 10")
+        || name_lower.contains("win10")
+        || file_lower.contains("windows_10")
+        || url_lower.contains(".esd")
+    {
+        Some(CuratedOsGen::Win10)
+    } else {
+        None
+    }
+}
+
+fn is_simplified_chinese_target_arch(system: &OnlineSystem) -> Option<&'static str> {
+    let name_lower = system.display_name.to_ascii_lowercase();
+    let file_lower = system
+        .filename
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let url_lower = system.download_url.to_ascii_lowercase();
+
+    for bad_locale in [
+        "en-us", "en_us", "zh-tw", "zh_tw", "zh-hk", "zh_hk", "ja-jp", "ko-kr", "de-de", "fr-fr",
+        "ru-ru", "_cht_", "_eng_", "繁体", "英文", "日语", "韩语", "arm64", "a64fre",
+    ] {
+        if name_lower.contains(bad_locale)
+            || file_lower.contains(bad_locale)
+            || url_lower.contains(bad_locale)
+        {
+            return None;
+        }
+    }
+
+    if (file_lower.ends_with(".esd") || url_lower.ends_with(".esd"))
+        && !file_lower.contains("zh-cn")
+        && !url_lower.contains("zh-cn")
+    {
+        return None;
+    }
+
+    if file_lower.contains("x86fre")
+        || file_lower.contains("_x86_")
+        || url_lower.contains("x86fre")
+        || name_lower.contains("x86")
+        || name_lower.contains("32位")
+    {
+        Some("x86")
+    } else {
+        Some("x64")
+    }
+}
+
+fn is_allowed_curated_edition(system: &OnlineSystem) -> bool {
+    let name_lower = system.display_name.to_ascii_lowercase();
+    let file_lower = system
+        .filename
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let url_lower = system.download_url.to_ascii_lowercase();
+
+    for excluded in [
+        "消费者",
+        "家庭",
+        "工作站",
+        "教育",
+        "旗舰",
+        "评估",
+        "初级",
+        "标准版",
+        "数据中心",
+        "consumer",
+        "workstation",
+        "education",
+        "ultimate",
+        "starter",
+        "evaluation",
+    ] {
+        if name_lower.contains(excluded) {
+            return false;
+        }
+    }
+
+    for excluded_file in [
+        "clientchina_ret",
+        "clientcombinedchina",
+        "_eval_",
+        "eval_x64",
+        "eval_x86",
+        "server",
+    ] {
+        if file_lower.contains(excluded_file) || url_lower.contains(excluded_file) {
+            return false;
+        }
+    }
+
+    name_lower.contains("专业")
+        || name_lower.contains("企业")
+        || name_lower.contains("批量许可")
+        || name_lower.contains("ltsc")
+        || name_lower.contains("ltsb")
+        || name_lower.contains("professional")
+        || name_lower.contains("enterprise")
+        || file_lower.contains("clientbusiness_vol")
+        || url_lower.contains("clientbusiness_vol")
+}
+
+fn extract_release_tag(system: &OnlineSystem) -> String {
+    let file_lower = system
+        .filename
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name_upper = system.display_name.to_ascii_uppercase();
+
+    for token in name_upper.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() == 4
+            && token.as_bytes()[0].is_ascii_digit()
+            && token.as_bytes()[1].is_ascii_digit()
+            && token.as_bytes()[2] == b'H'
+            && matches!(token.as_bytes()[3], b'1' | b'2')
+        {
+            return token.to_owned();
+        }
+        if matches!(token, "2004" | "1909" | "1903" | "1809" | "1803" | "1709") {
+            return token.to_owned();
+        }
+        if (name_upper.contains("LTSC") || name_upper.contains("LTSB"))
+            && matches!(token, "2024" | "2021" | "2019" | "2016" | "2015")
+        {
+            return format!("LTSC {token}");
+        }
+    }
+
+    for token in file_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() == 4
+            && token.as_bytes()[0].is_ascii_digit()
+            && token.as_bytes()[1].is_ascii_digit()
+            && token.as_bytes()[2] == b'h'
+            && matches!(token.as_bytes()[3], b'1' | b'2')
+        {
+            return token.to_ascii_uppercase();
+        }
+    }
+
+    if let Some(build) = file_lower
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        return match build {
+            26_300..=26_399 => "26H2".to_owned(),
+            26_200..=26_299 => "25H2".to_owned(),
+            26_100..=26_199 => "24H2".to_owned(),
+            22_631..=22_699 => "23H2".to_owned(),
+            22_621..=22_630 => "22H2".to_owned(),
+            22_000..=22_620 => "21H2".to_owned(),
+            19_045 => "22H2".to_owned(),
+            19_044 => "21H2".to_owned(),
+            19_041 => "2004".to_owned(),
+            18_363 => "1909".to_owned(),
+            17_763 => "1809".to_owned(),
+            16_299 => "1709".to_owned(),
+            _ => format!("B{build}"),
+        };
+    }
+
+    if name_upper.contains("SP1") || file_lower.contains("sp1") {
+        return "SP1".to_owned();
+    }
+    String::new()
+}
+
+fn release_sort_key(release: &str) -> ReleaseSortKey {
+    let r = release.trim().to_ascii_uppercase();
+    if let Some(year_str) = r.strip_prefix("LTSC ") {
+        let year = year_str.parse::<u32>().unwrap_or(0);
+        return ReleaseSortKey {
+            major_year: year,
+            sub_rank: 0,
+        };
+    }
+    if r.len() == 4 && r.as_bytes()[2] == b'H' {
+        let yy = r[..2].parse::<u32>().unwrap_or(0);
+        let half = r[3..4].parse::<u8>().unwrap_or(0);
+        return ReleaseSortKey {
+            major_year: 2000 + yy,
+            sub_rank: half * 10,
+        };
+    }
+    match r.as_str() {
+        "2004" => ReleaseSortKey {
+            major_year: 2020,
+            sub_rank: 5,
+        },
+        "1909" => ReleaseSortKey {
+            major_year: 2019,
+            sub_rank: 20,
+        },
+        "1903" => ReleaseSortKey {
+            major_year: 2019,
+            sub_rank: 10,
+        },
+        "1809" => ReleaseSortKey {
+            major_year: 2018,
+            sub_rank: 20,
+        },
+        "1803" => ReleaseSortKey {
+            major_year: 2018,
+            sub_rank: 10,
+        },
+        "1709" => ReleaseSortKey {
+            major_year: 2017,
+            sub_rank: 20,
+        },
+        "SP1" => ReleaseSortKey {
+            major_year: 2011,
+            sub_rank: 1,
+        },
+        _ => ReleaseSortKey {
+            major_year: 0,
+            sub_rank: 0,
+        },
+    }
+}
+
+/// 合并微软官方商业版与上游目录，仅保留简体中文 Win7/Win10/Win11 的专业版、企业版和 LTSC，
+/// 彻底剔除消费者版、服务器版、工作站版，并用同代 CLIENTBUSINESS_VOL 取代 CLIENTCONSUMER_RET。
+pub(crate) fn curate_official_system_images(
+    official: Vec<OnlineSystem>,
+    api: Vec<OnlineSystem>,
+) -> Vec<OnlineSystem> {
+    struct Candidate {
+        system: OnlineSystem,
+        os_gen: CuratedOsGen,
+        release: String,
+        arch: &'static str,
+        is_business_vol: bool,
+        is_ltsc: bool,
+        from_official: bool,
+    }
+
+    let mut candidates = Vec::new();
+    for (from_official, system) in official
+        .into_iter()
+        .map(|s| (true, s))
+        .chain(api.into_iter().map(|s| (false, s)))
+    {
+        let Some(os_gen) = detect_curated_os_gen(&system) else {
+            continue;
+        };
+        let Some(arch) = is_simplified_chinese_target_arch(&system) else {
+            continue;
+        };
+        if !is_allowed_curated_edition(&system) {
+            continue;
+        }
+        let release = extract_release_tag(&system);
+        let file_lower = system
+            .filename
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let url_lower = system.download_url.to_ascii_lowercase();
+        let name_lower = system.display_name.to_ascii_lowercase();
+        let is_business_vol =
+            file_lower.contains("clientbusiness_vol") || url_lower.contains("clientbusiness_vol");
+        let is_ltsc = name_lower.contains("ltsc")
+            || name_lower.contains("ltsb")
+            || file_lower.contains("ltsc")
+            || file_lower.contains("ltsb");
+
+        candidates.push(Candidate {
+            system,
+            os_gen,
+            release,
+            arch,
+            is_business_vol,
+            is_ltsc,
+            from_official,
+        });
+    }
+
+    let business_keys: std::collections::BTreeSet<(u8, String, &'static str)> = candidates
+        .iter()
+        .filter(|c| c.is_business_vol && !c.release.is_empty())
+        .map(|c| (c.os_gen.rank(), c.release.clone(), c.arch))
+        .collect();
+
+    let mut kept = Vec::new();
+    for mut c in candidates {
+        if !c.is_business_vol && !c.is_ltsc && !c.release.is_empty() {
+            let file_lower = c
+                .system
+                .filename
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let url_lower = c.system.download_url.to_ascii_lowercase();
+            let is_consumer_pkg = file_lower.contains("clientconsumer_ret")
+                || url_lower.contains("clientconsumer_ret");
+            if is_consumer_pkg
+                && business_keys.contains(&(c.os_gen.rank(), c.release.clone(), c.arch))
+            {
+                continue;
+            }
+        }
+
+        if !c.from_official {
+            let clean_rel = if c.release.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", c.release)
+            };
+            if c.is_ltsc {
+                if !c.system.display_name.contains("简体中文") {
+                    c.system.display_name =
+                        format!("{}（简体中文 {}）", c.system.display_name.trim(), c.arch);
+                }
+            } else if c.is_business_vol {
+                c.system.display_name = format!(
+                    "{}{} 专业版 / 企业版（简体中文 {}）",
+                    c.os_gen.label(),
+                    clean_rel,
+                    c.arch
+                );
+            } else if !c.system.display_name.contains("简体中文") {
+                c.system.display_name =
+                    format!("{}（简体中文 {}）", c.system.display_name.trim(), c.arch);
+            }
+        }
+
+        kept.push(c);
+    }
+
+    kept.sort_by(|a, b| {
+        b.os_gen
+            .rank()
+            .cmp(&a.os_gen.rank())
+            .then_with(|| release_sort_key(&b.release).cmp(&release_sort_key(&a.release)))
+            .then_with(|| (b.arch == "x64").cmp(&(a.arch == "x64")))
+            .then_with(|| b.from_official.cmp(&a.from_official))
+            .then_with(|| b.is_business_vol.cmp(&a.is_business_vol))
+    });
+
+    let mut result: Vec<OnlineSystem> = Vec::with_capacity(kept.len());
+    let mut seen_urls = std::collections::BTreeSet::new();
+    let mut seen_slots = std::collections::BTreeSet::new();
+    for c in kept {
+        let url_key = c
+            .system
+            .download_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&c.system.download_url)
+            .to_ascii_lowercase();
+        if !seen_urls.insert(url_key) {
+            continue;
+        }
+        if !c.release.is_empty() {
+            let slot_key = (c.os_gen.rank(), c.release.clone(), c.arch, c.is_ltsc);
+            if !seen_slots.insert(slot_key) {
+                continue;
+            }
+        }
+        result.push(c.system);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -716,6 +1139,126 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert!(merged[0].display_name.contains("25H2"));
         assert_eq!(merged[1].display_name, "Windows 11 专业版");
+    }
+
+    #[test]
+    fn curate_filters_consumers_servers_workstations_and_prefers_business_vol() {
+        let official = vec![
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/26300_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 11 26H2 专业版 / 企业版（简体中文 x64，5.60 GB）".into(),
+                is_win11: true,
+                filename: Some("26300.9974_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/26100_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 11 24H2 专业版 / 企业版（简体中文 x64，5.50 GB）".into(),
+                is_win11: true,
+                filename: Some("26100.4349_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/19045_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 10 22H2 专业版 / 企业版（简体中文 x64，3.90 GB）".into(),
+                is_win11: false,
+                filename: Some("19045.3803_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+        ];
+        let api = vec![
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/26200_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 11 25H2 消费者版".into(),
+                is_win11: true,
+                filename: Some("26200.7462_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/26200_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 11 25H2 批量许可版".into(),
+                is_win11: true,
+                filename: Some("26200.7462_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/26100_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd".into(),
+                display_name: "Windows 11 24H2 专业版".into(),
+                is_win11: true,
+                filename: Some("26100.4349_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "https://example.com/win_server_2022.esd".into(),
+                display_name: "Windows Server 2022".into(),
+                is_win11: false,
+                filename: Some("server2022_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "https://example.com/win11_workstation.esd".into(),
+                display_name: "Windows 11 专业工作站版".into(),
+                is_win11: true,
+                filename: Some("win11_workstation_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "https://example.com/win10_ltsc_2021.esd".into(),
+                display_name: "Windows 10 企业版 LTSC 2021".into(),
+                is_win11: false,
+                filename: Some("19044_ltsc_2021_x64_zh-cn.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "https://example.com/win7_pro.wim".into(),
+                display_name: "Windows 7 SP1 专业版".into(),
+                is_win11: false,
+                filename: Some("win7_sp1_pro_x64_zh-cn.wim".into()),
+                md5: None,
+                sha256: None,
+            },
+            OnlineSystem {
+                download_url: "http://dl.delivery.mp.microsoft.com/files/19044_CLIENTCONSUMER_RET_x64FRE_en-us.esd".into(),
+                display_name: "Windows 10 21H2 专业版 English".into(),
+                is_win11: false,
+                filename: Some("19044.1288_CLIENTCONSUMER_RET_x64FRE_en-us.esd".into()),
+                md5: None,
+                sha256: None,
+            },
+        ];
+
+        let curated = curate_official_system_images(official, api);
+        let names: Vec<&str> = curated.iter().map(|s| s.display_name.as_str()).collect();
+        assert_eq!(names.len(), 6);
+        assert!(names[0].contains("Windows 11 26H2 专业版 / 企业版"));
+        assert_eq!(names[1], "Windows 11 25H2 专业版 / 企业版（简体中文 x64）");
+        assert!(names[2].contains("Windows 11 24H2 专业版 / 企业版"));
+        assert!(names[3].contains("Windows 10 22H2 专业版 / 企业版"));
+        assert!(names
+            .iter()
+            .any(|n| n.contains("Windows 10 企业版 LTSC 2021")));
+        assert!(names.iter().any(|n| n.contains("Windows 7 SP1 专业版")));
+        assert!(!names.iter().any(|n| n.contains("消费者")
+            || n.contains("Server")
+            || n.contains("工作站")
+            || n.contains("English")));
+        // 确认 24H2 没有被消费者版重复列出
+        assert_eq!(
+            curated
+                .iter()
+                .filter(|s| s.display_name.contains("24H2"))
+                .count(),
+            1
+        );
     }
 
     #[test]

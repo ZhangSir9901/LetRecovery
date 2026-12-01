@@ -1,11 +1,11 @@
+//! 本文件核心作用：从微软官方 MCT 目录获取并校验简体中文商业版（专业版/企业版）系统镜像直链。
 //! Microsoft Media Creation Tool product-catalogue boundary.
 //!
-//! Windows 11 25H2 no longer uses the legacy fixed `products.cab` fwlink. The
-//! current MCT asks Microsoft Update Metadata Service for a short-lived CAB URL;
-//! that CAB contains long-lived `CLIENTCONSUMER_RET` ESD URLs and their SHA-256
-//! hashes. This module mirrors that read-only flow, verifies the CAB response,
-//! extracts `products.xml` through the shared SetupAPI boundary, and publishes
-//! only the Simplified-Chinese x64 consumer ESD.
+//! Fetches official Simplified-Chinese x64/x86 business ESD payloads (`CLIENTBUSINESS_VOL`,
+//! containing Professional and Enterprise editions) from:
+//! 1. Dynamic Windows 11 Update Metadata Service (26H2 / latest),
+//! 2. Windows 11 24H2 official MCT CAB (`LinkId=2156292`), and
+//! 3. Windows 10 22H2 official MCT CAB (`LinkId=841361`).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -26,6 +26,7 @@ const UPDATE_SEARCH_URL: &str =
     "https://fe3.delivery.mp.microsoft.com/UpdateMetadataService/updates/search/v1/bydeviceinfo/";
 const WINDOWS_11_PRODUCTS: &str = "PN=Windows.Products.Cab.amd64&V=0.0.0.0";
 const WINDOWS_11_DEVICE_ATTRIBUTES: &str = "DUScan=1;OSVersion=10.0.26100.1";
+const WINDOWS_11_24H2_PRODUCTS_CAB: &str = "https://go.microsoft.com/fwlink?linkid=2156292";
 const WINDOWS_10_PRODUCTS_CAB: &str = "https://go.microsoft.com/fwlink/?LinkId=841361";
 const PRODUCTS_XML: &str = "products.xml";
 const MAX_REDIRECTS: usize = 5;
@@ -70,32 +71,68 @@ struct ProductImage {
     size: u64,
     sha256: Option<String>,
     is_win11: bool,
+    build: u32,
     release: String,
+    arch_label: &'static str,
 }
 
-/// Fetches the current official Simplified-Chinese x64 consumer ESD list.
+/// Fetches the current official Simplified-Chinese business (`CLIENTBUSINESS_VOL`: Pro/Enterprise)
+/// ESD catalogue from Microsoft's live dynamic and official fwlink MCT feeds.
 ///
-/// Windows 11 is mandatory because the dynamic Microsoft catalogue is the
-/// authoritative source requested by mode 1. Windows 10 is appended when its
-/// legacy official fwlink remains available, but its failure must not hide a
-/// valid current Windows 11 catalogue.
+/// Each feed is queried independently so one transient upstream failure does not hide the others;
+/// fails closed only when every source fails or yields zero business ESD entries.
 pub fn fetch_current_systems() -> Result<Vec<OnlineSystem>> {
     let client = build_client()?;
-    let win11_location = fetch_windows_11_cab_location(&client)
-        .context("query Microsoft Windows 11 products.cab metadata")?;
-    let win11 = fetch_and_parse_products_cab(&client, &win11_location)
-        .context("read Microsoft Windows 11 products.cab")?;
-    if !win11.is_win11 {
-        bail!("Microsoft Windows 11 catalogue returned a non-Windows-11 image");
+    let mut collected: Vec<ProductImage> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    match fetch_windows_11_cab_location(&client)
+        .context("query Microsoft dynamic Windows 11 products.cab metadata")
+        .and_then(|loc| {
+            fetch_and_parse_products_cab(&client, &loc)
+                .context("read Microsoft dynamic Windows 11 products.cab")
+        }) {
+        Ok(list) => collected.extend(list),
+        Err(error) => {
+            log::warn!("微软动态 Win11 商业版目录拉取失败: {error:#}");
+            errors.push(format!("Win11 dynamic: {error:#}"));
+        }
     }
 
-    let mut systems = vec![to_online_system(win11)];
-    match fetch_legacy_windows_10(&client) {
-        Ok(win10) if !win10.is_win11 => systems.push(to_online_system(win10)),
-        Ok(_) => log::warn!("Microsoft Windows 10 catalogue unexpectedly returned Windows 11"),
-        Err(error) => log::warn!(
-            "Microsoft Windows 10 products.cab is temporarily unavailable; keeping the current Windows 11 entry: {error:#}"
-        ),
+    for (label, cab_url) in [
+        ("Win11 24H2", WINDOWS_11_24H2_PRODUCTS_CAB),
+        ("Win10 22H2", WINDOWS_10_PRODUCTS_CAB),
+    ] {
+        match fetch_legacy_products_cab(&client, cab_url)
+            .with_context(|| format!("read Microsoft {label} products.cab"))
+        {
+            Ok(list) => collected.extend(list),
+            Err(error) => {
+                log::warn!("微软 {label} 官方商业版目录拉取失败: {error:#}");
+                errors.push(format!("{label}: {error:#}"));
+            }
+        }
+    }
+
+    let mut seen_urls = std::collections::BTreeSet::new();
+    let mut systems = Vec::new();
+    for image in collected {
+        let key = image
+            .download_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(&image.download_url)
+            .to_ascii_lowercase();
+        if seen_urls.insert(key) {
+            systems.push(to_online_system(image));
+        }
+    }
+
+    if systems.is_empty() {
+        bail!(
+            "all Microsoft MCT business feeds failed: {}",
+            errors.join("; ")
+        );
     }
     Ok(systems)
 }
@@ -179,7 +216,7 @@ fn validate_dynamic_cab_location(location: UpdateFileLocation) -> Result<UpdateF
 fn fetch_and_parse_products_cab(
     client: &Client,
     location: &UpdateFileLocation,
-) -> Result<ProductImage> {
+) -> Result<Vec<ProductImage>> {
     let response = client
         .get(&location.url)
         .header(
@@ -202,20 +239,20 @@ fn fetch_and_parse_products_cab(
     parse_cab_bytes(&bytes, ImageHashPolicy::RequireSha256)
 }
 
-fn fetch_legacy_windows_10(client: &Client) -> Result<ProductImage> {
+fn fetch_legacy_products_cab(client: &Client, cab_url: &str) -> Result<Vec<ProductImage>> {
     let response = client
-        .get(WINDOWS_10_PRODUCTS_CAB)
+        .get(cab_url)
         .header(
             ACCEPT,
             "application/vnd.ms-cab-compressed, application/octet-stream",
         )
         .header("Accept-Encoding", "identity")
         .send()
-        .context("download Microsoft Windows 10 products.cab")?;
+        .context("download Microsoft legacy products.cab")?;
     validate_final_url(&response, TransportRole::LegacyCabinet)?;
     let bytes = read_bounded(response, MAX_CAB_BYTES)?;
     if bytes.len() < MIN_CAB_BYTES as usize {
-        bail!("Microsoft Windows 10 products.cab is unexpectedly small");
+        bail!("Microsoft legacy products.cab is unexpectedly small");
     }
     parse_cab_bytes(&bytes, ImageHashPolicy::AllowLegacySha1)
 }
@@ -238,7 +275,7 @@ enum ImageHashPolicy {
     AllowLegacySha1,
 }
 
-fn parse_cab_bytes(bytes: &[u8], hash_policy: ImageHashPolicy) -> Result<ProductImage> {
+fn parse_cab_bytes(bytes: &[u8], hash_policy: ImageHashPolicy) -> Result<Vec<ProductImage>> {
     if bytes.len() < MIN_CAB_BYTES as usize
         || bytes.len() > MAX_CAB_BYTES
         || !bytes.starts_with(b"MSCF")
@@ -292,7 +329,7 @@ fn parse_cab_bytes(bytes: &[u8], hash_policy: ImageHashPolicy) -> Result<Product
     parse_products_xml(xml, hash_policy)
 }
 
-fn parse_products_xml(xml: &str, hash_policy: ImageHashPolicy) -> Result<ProductImage> {
+fn parse_products_xml(xml: &str, hash_policy: ImageHashPolicy) -> Result<Vec<ProductImage>> {
     let document = roxmltree::Document::parse(xml).context("parse Microsoft products.xml")?;
     if document.root_element().tag_name().name() != "MCT" {
         bail!("Microsoft products.xml has an unexpected root element");
@@ -305,63 +342,62 @@ fn parse_products_xml(xml: &str, hash_policy: ImageHashPolicy) -> Result<Product
         let filename = child_text(node, "FileName").unwrap_or_default();
         let language = child_text(node, "LanguageCode").unwrap_or_default();
         let architecture = child_text(node, "Architecture").unwrap_or_default();
-        if !language.eq_ignore_ascii_case("zh-cn")
-            || !architecture.eq_ignore_ascii_case("x64")
-            || !is_consumer_x64_zh_cn_esd(filename)
-        {
+        if !language.eq_ignore_ascii_case("zh-cn") {
             continue;
         }
+        let Some(arch_label) = classify_business_zh_cn_arch(filename, architecture) else {
+            continue;
+        };
 
-        let url_text = child_text(node, "FilePath").context("consumer ESD has no FilePath")?;
+        let url_text = child_text(node, "FilePath").context("business ESD has no FilePath")?;
         let url = validate_esd_url(url_text)?;
         let size = child_text(node, "Size")
-            .context("consumer ESD has no Size")?
+            .context("business ESD has no Size")?
             .parse::<u64>()
-            .context("consumer ESD has an invalid Size")?;
+            .context("business ESD has an invalid Size")?;
         if size == 0 || size > MAX_ESD_BYTES {
-            bail!("consumer ESD declared an unsafe size");
+            bail!("business ESD declared an unsafe size");
         }
         let sha256 = match child_text(node, "Sha256") {
             Some(value) => {
                 let value = value.trim().to_ascii_lowercase();
                 if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    bail!("consumer ESD has an invalid SHA-256");
+                    bail!("business ESD has an invalid SHA-256");
                 }
                 Some(value)
             }
             None if matches!(hash_policy, ImageHashPolicy::RequireSha256) => {
-                bail!("consumer ESD has no SHA-256");
+                bail!("business ESD has no SHA-256");
             }
             None => {
-                // Microsoft's maintained Windows 10 22H2 products.cab still
-                // uses the legacy Sha1 field. Validate the declaration but do
-                // not promote SHA-1 into the SHA-256 integrity contract.
                 let sha1 = child_text(node, "Sha1")
-                    .context("legacy consumer ESD has no declared hash")?
+                    .context("legacy business ESD has no declared hash")?
                     .trim();
                 if sha1.len() != 40 || !sha1.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    bail!("legacy consumer ESD has an invalid SHA-1");
+                    bail!("legacy business ESD has an invalid SHA-1");
                 }
                 None
             }
         };
         lr_core::download_integrity::validate_download_filename(filename)
-            .context("consumer ESD has an unsafe filename")?;
+            .context("business ESD has an unsafe filename")?;
         if url
             .path_segments()
             .and_then(Iterator::last)
             .is_none_or(|remote_name| remote_name != filename)
         {
-            bail!("consumer ESD filename does not match its Microsoft URL");
+            bail!("business ESD filename does not match its Microsoft URL");
         }
-        let (is_win11, release) = classify_release(filename)?;
+        let (is_win11, build, release) = classify_release(filename)?;
         let image = ProductImage {
             filename: filename.to_owned(),
             download_url: url.to_string(),
             size,
             sha256,
             is_win11,
+            build,
             release,
+            arch_label,
         };
         let identity = image.download_url.to_ascii_lowercase();
         if let Some(existing) = images.get(&identity) {
@@ -372,11 +408,17 @@ fn parse_products_xml(xml: &str, hash_policy: ImageHashPolicy) -> Result<Product
             images.insert(identity, image);
         }
     }
-    match images.len() {
-        1 => Ok(images.into_values().next().expect("one image exists")),
-        0 => bail!("Microsoft products.xml has no Simplified-Chinese x64 consumer ESD"),
-        _ => bail!("Microsoft products.xml contains multiple consumer ESD payloads"),
+    if images.is_empty() {
+        bail!("Microsoft products.xml has no Simplified-Chinese x64/x86 business ESD");
     }
+    let mut sorted: Vec<ProductImage> = images.into_values().collect();
+    sorted.sort_by(|a, b| {
+        b.is_win11
+            .cmp(&a.is_win11)
+            .then_with(|| b.build.cmp(&a.build))
+            .then_with(|| (b.arch_label == "x64").cmp(&(a.arch_label == "x64")))
+    });
+    Ok(sorted)
 }
 
 fn child_text<'a, 'input>(node: roxmltree::Node<'a, 'input>, name: &str) -> Option<&'a str> {
@@ -387,23 +429,32 @@ fn child_text<'a, 'input>(node: roxmltree::Node<'a, 'input>, name: &str) -> Opti
         .filter(|value| !value.is_empty())
 }
 
-fn is_consumer_x64_zh_cn_esd(filename: &str) -> bool {
-    filename
-        .to_ascii_lowercase()
-        .ends_with("_clientconsumer_ret_x64fre_zh-cn.esd")
+fn classify_business_zh_cn_arch(filename: &str, architecture: &str) -> Option<&'static str> {
+    let lower = filename.to_ascii_lowercase();
+    if architecture.eq_ignore_ascii_case("x64")
+        && lower.ends_with("_clientbusiness_vol_x64fre_zh-cn.esd")
+    {
+        Some("x64")
+    } else if architecture.eq_ignore_ascii_case("x86")
+        && lower.ends_with("_clientbusiness_vol_x86fre_zh-cn.esd")
+    {
+        Some("x86")
+    } else {
+        None
+    }
 }
 
-fn classify_release(filename: &str) -> Result<(bool, String)> {
+fn classify_release(filename: &str) -> Result<(bool, u32, String)> {
     let build = filename
         .split('.')
         .next()
-        .context("consumer ESD filename has no build")?
+        .context("business ESD filename has no build")?
         .parse::<u32>()
-        .context("consumer ESD filename has an invalid build")?;
+        .context("business ESD filename has an invalid build")?;
     let is_win11 = match build {
         10_240..=21_999 => false,
         22_000..=99_999 => true,
-        _ => bail!("consumer ESD build is outside the supported Windows 10/11 range"),
+        _ => bail!("business ESD build is outside the supported Windows 10/11 range"),
     };
     let release = filename
         .split(|character: char| !character.is_ascii_alphanumeric())
@@ -416,8 +467,26 @@ fn classify_release(filename: &str) -> Result<(bool, String)> {
                 && matches!(lower.as_bytes()[3], b'1' | b'2')
         })
         .map(str::to_ascii_uppercase)
-        .context("consumer ESD filename has no release identifier")?;
-    Ok((is_win11, release))
+        .unwrap_or_else(|| match build {
+            26_300..=26_399 => "26H2".to_owned(),
+            26_200..=26_299 => "25H2".to_owned(),
+            26_100..=26_199 => "24H2".to_owned(),
+            22_631..=22_699 => "23H2".to_owned(),
+            22_621..=22_630 => "22H2".to_owned(),
+            22_000..=22_620 => "21H2".to_owned(),
+            19_045 => "22H2".to_owned(),
+            19_044 => "21H2".to_owned(),
+            19_043 => "21H1".to_owned(),
+            19_042 => "20H2".to_owned(),
+            19_041 => "2004".to_owned(),
+            18_363 => "1909".to_owned(),
+            18_362 => "1903".to_owned(),
+            17_763 => "1809".to_owned(),
+            17_134 => "1803".to_owned(),
+            16_299 => "1709".to_owned(),
+            _ => format!("Build {build}"),
+        });
+    Ok((is_win11, build, release))
 }
 
 fn validate_esd_url(value: &str) -> Result<Url> {
@@ -445,8 +514,9 @@ fn to_online_system(image: ProductImage) -> OnlineSystem {
     OnlineSystem {
         download_url: image.download_url,
         display_name: format!(
-            "{family} {} 官方原版（简体中文 x64 ESD，{}）",
+            "{family} {} 专业版 / 企业版（简体中文 {}，{}）",
             image.release,
+            image.arch_label,
             format_bytes(image.size)
         ),
         is_win11: image.is_win11,
@@ -580,56 +650,94 @@ fn hex_to_bytes(value: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    const CURRENT_25H2_XML: &str = r#"
+    const CURRENT_26H2_XML: &str = r#"
       <MCT><Catalogs><Catalog><PublishedMedia><Files>
         <File>
-          <FileName>26200.8875.260711-1836.25h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FileName>
+          <FileName>26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FileName>
           <LanguageCode>zh-cn</LanguageCode><Architecture>x64</Architecture>
           <Edition>Professional</Edition><Size>6167539878</Size>
           <Sha256>9af007141812ab958a957d12378e79c29da712ed979697e182548dcdb5cb3d78</Sha256>
-          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/06947912-0f3c-4098-b6d3-05f51d27373a/26200.8875.260711-1836.25h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FilePath>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/06947912-0f3c-4098-b6d3-05f51d27373a/26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FilePath>
         </File>
         <File>
-          <FileName>26200.8875.260711-1836.25h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FileName>
+          <FileName>26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTCHINA_RET_x64FRE_zh-cn.esd</FileName>
           <LanguageCode>zh-cn</LanguageCode><Architecture>x64</Architecture>
-          <Edition>Core</Edition><Size>6167539878</Size>
+          <Edition>CoreCountrySpecific</Edition><Size>6100000000</Size>
           <Sha256>9af007141812ab958a957d12378e79c29da712ed979697e182548dcdb5cb3d78</Sha256>
-          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/06947912-0f3c-4098-b6d3-05f51d27373a/26200.8875.260711-1836.25h2_ge_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FilePath>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/11111111-0f3c-4098-b6d3-05f51d27373a/26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTCHINA_RET_x64FRE_zh-cn.esd</FilePath>
+        </File>
+        <File>
+          <FileName>26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FileName>
+          <LanguageCode>zh-cn</LanguageCode><Architecture>x64</Architecture>
+          <Edition>Enterprise</Edition><Size>5981234567</Size>
+          <Sha256>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</Sha256>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/22222222-0f3c-4098-b6d3-05f51d27373a/26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FilePath>
+        </File>
+        <File>
+          <FileName>26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTBUSINESS_VOL_A64FRE_zh-cn.esd</FileName>
+          <LanguageCode>zh-cn</LanguageCode><Architecture>ARM64</Architecture>
+          <Edition>Enterprise</Edition><Size>5800000000</Size>
+          <Sha256>bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</Sha256>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/33333333-0f3c-4098-b6d3-05f51d27373a/26300.9974.261109-1159.26h2_ge_release_svc_refresh_CLIENTBUSINESS_VOL_A64FRE_zh-cn.esd</FilePath>
         </File>
       </Files></PublishedMedia></Catalog></Catalogs></MCT>
     "#;
 
-    const LEGACY_22H2_XML: &str = r#"
+    const LEGACY_24H2_AND_22H2_XML: &str = r#"
       <MCT><Catalogs><Catalog><PublishedMedia><Files>
         <File>
-          <FileName>19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FileName>
+          <FileName>26100.4349.250607-1500.ge_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FileName>
           <LanguageCode>zh-cn</LanguageCode><Architecture>x64</Architecture>
-          <Edition>Professional</Edition><Size>4185785021</Size>
+          <Edition>Enterprise</Edition><Size>5900000000</Size>
+          <Sha1>1f100bb1a02e66e04401dbea6de91687160adb35</Sha1>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/471ba147-8ecc-4062-b858-1ce5b706b822/26100.4349.250607-1500.ge_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FilePath>
+        </File>
+        <File>
+          <FileName>19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FileName>
+          <LanguageCode>zh-cn</LanguageCode><Architecture>x64</Architecture>
+          <Edition>Enterprise</Edition><Size>4050000000</Size>
           <Sha1>b4c440e96bd81efc6245d5fcc4682440d738e51a</Sha1>
-          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/04dcfb20-5583-43e7-8be1-30501b0a1c6e/19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTCONSUMER_RET_x64FRE_zh-cn.esd</FilePath>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/04dcfb20-5583-43e7-8be1-30501b0a1c6e/19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTBUSINESS_VOL_x64FRE_zh-cn.esd</FilePath>
+        </File>
+        <File>
+          <FileName>19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTBUSINESS_VOL_x86FRE_zh-cn.esd</FileName>
+          <LanguageCode>zh-cn</LanguageCode><Architecture>x86</Architecture>
+          <Edition>Enterprise</Edition><Size>2950000000</Size>
+          <Sha1>96b6fc82869976f72adb1d9e5933bcf36eddc15e</Sha1>
+          <FilePath>http://dl.delivery.mp.microsoft.com/filestreamingservice/files/2c06324f-4fb7-4454-92ad-7787d59851dd/19045.3803.231204-0204.22h2_release_svc_refresh_CLIENTBUSINESS_VOL_x86FRE_zh-cn.esd</FilePath>
         </File>
       </Files></PublishedMedia></Catalog></Catalogs></MCT>
     "#;
 
     #[test]
-    fn parses_and_deduplicates_current_25h2_consumer_esd() {
-        let image = parse_products_xml(CURRENT_25H2_XML, ImageHashPolicy::RequireSha256).unwrap();
+    fn parses_only_zh_cn_business_esds_and_excludes_consumer_and_arm64() {
+        let images = parse_products_xml(CURRENT_26H2_XML, ImageHashPolicy::RequireSha256).unwrap();
+        assert_eq!(images.len(), 1);
+        let image = &images[0];
         assert!(image.is_win11);
-        assert_eq!(image.release, "25H2");
-        assert_eq!(image.size, 6_167_539_878);
+        assert_eq!(image.release, "26H2");
+        assert_eq!(image.arch_label, "x64");
+        assert_eq!(image.size, 5_981_234_567);
         assert_eq!(image.sha256.as_deref().map(str::len), Some(64));
-        assert!(image
-            .download_url
-            .starts_with("http://dl.delivery.mp.microsoft.com/filestreamingservice/files/"));
+        assert!(image.download_url.contains("CLIENTBUSINESS_VOL"));
     }
 
     #[test]
-    fn accepts_the_official_legacy_windows_10_sha1_without_claiming_sha256() {
-        let image = parse_products_xml(LEGACY_22H2_XML, ImageHashPolicy::AllowLegacySha1).unwrap();
-        assert!(!image.is_win11);
-        assert_eq!(image.release, "22H2");
-        assert!(image.sha256.is_none());
-        assert!(parse_products_xml(LEGACY_22H2_XML, ImageHashPolicy::RequireSha256).is_err());
+    fn classifies_24h2_build_without_token_and_win10_x64_x86_business_esds() {
+        let images =
+            parse_products_xml(LEGACY_24H2_AND_22H2_XML, ImageHashPolicy::AllowLegacySha1).unwrap();
+        assert_eq!(images.len(), 3);
+        assert!(images[0].is_win11);
+        assert_eq!(images[0].release, "24H2");
+        assert_eq!(images[0].arch_label, "x64");
+        assert!(!images[1].is_win11);
+        assert_eq!(images[1].release, "22H2");
+        assert_eq!(images[1].arch_label, "x64");
+        assert!(!images[2].is_win11);
+        assert_eq!(images[2].arch_label, "x86");
+        assert!(
+            parse_products_xml(LEGACY_24H2_AND_22H2_XML, ImageHashPolicy::RequireSha256).is_err()
+        );
     }
 
     #[test]
@@ -665,29 +773,29 @@ mod tests {
     }
 
     #[test]
-    fn formats_official_list_entry_without_exposing_volume_numbers() {
-        let image = parse_products_xml(CURRENT_25H2_XML, ImageHashPolicy::RequireSha256).unwrap();
-        let system = to_online_system(image);
-        assert!(system.display_name.starts_with("Windows 11 25H2 官方原版"));
-        assert!(!system.display_name.starts_with("1."));
+    fn formats_official_list_entry_with_pro_enterprise_zh_cn_label() {
+        let mut images =
+            parse_products_xml(CURRENT_26H2_XML, ImageHashPolicy::RequireSha256).unwrap();
+        let system = to_online_system(images.remove(0));
+        assert!(system
+            .display_name
+            .starts_with("Windows 11 26H2 专业版 / 企业版"));
+        assert!(system.display_name.contains("简体中文 x64"));
         assert_eq!(system.sha256.as_deref().map(str::len), Some(64));
     }
 
     #[test]
     #[ignore = "requires the live Microsoft Update Metadata Service"]
-    fn live_catalogue_returns_a_long_lived_25h2_esd() {
+    fn live_catalogue_returns_zh_cn_business_esds() {
         let systems = fetch_current_systems().unwrap();
-        let win11 = systems.iter().find(|system| system.is_win11).unwrap();
-        assert!(win11.display_name.contains("25H2"));
-        assert!(win11
-            .download_url
-            .starts_with("http://dl.delivery.mp.microsoft.com/filestreamingservice/files/"));
-        assert!(!win11.download_url.contains('?'));
-        assert_eq!(win11.sha256.as_deref().map(str::len), Some(64));
-
-        let win10 = systems.iter().find(|system| !system.is_win11).unwrap();
-        assert!(win10.display_name.contains("22H2"));
-        assert!(win10.download_url.contains("CLIENTCONSUMER_RET"));
-        assert!(win10.sha256.is_none());
+        assert!(systems
+            .iter()
+            .any(|system| system.is_win11 && system.download_url.contains("CLIENTBUSINESS_VOL")));
+        assert!(systems
+            .iter()
+            .any(|system| !system.is_win11 && system.download_url.contains("CLIENTBUSINESS_VOL")));
+        assert!(systems
+            .iter()
+            .all(|system| !system.download_url.contains("CLIENTCONSUMER_RET")));
     }
 }
